@@ -16,14 +16,18 @@ kalshi-tennis-lab/
 │   └── daily-settlement-review/SKILL.md
 ├── src/
 │   ├── fees.py                      # Kalshi taker/maker fee, break-even, and EV math
-│   └── kalshi_client.py             # Read-only public Kalshi tennis market scanner
+│   ├── kalshi_client.py             # Read-only public Kalshi tennis market scanner
+│   ├── data_loader.py               # Historical ATP/WTA match & Pinnacle odds loader
+│   ├── elo_model.py                 # Leak-free overall + surface-specific Elo engine
+│   └── backtest.py                  # Chronological walk-forward backtester & audit report
 ├── tests/
-│   └── test_fees.py                 # Unit tests for all fee and EV calculations
+│   ├── test_fees.py                 # Unit tests for Kalshi fee and EV math
+│   └── test_elo.py                  # Unit + anti-leakage tests for Elo & backtester
 ├── data/
-│   ├── raw/                         # Timestamped raw JSON snapshots (gitignored)
-│   └── processed/                   # Cleaned datasets for future milestones (gitignored)
+│   ├── raw/                         # Cached raw snapshots & historical downloads (gitignored)
+│   └── processed/                   # Normalized chronological match dataset (gitignored)
 ├── ledger/                          # Paper-trading ledger logs (future milestones)
-├── reports/                         # Plain-English scouting & settlement summaries
+├── reports/                         # Backtest, scouting & settlement reports
 ├── pytest.ini                       # Pytest configuration so `pytest` finds `src/`
 └── requirements.txt
 ```
@@ -35,24 +39,23 @@ kalshi-tennis-lab/
    pip install -r requirements.txt
    ```
 
-2. **Run the unit tests:**
+2. **Run all unit & anti-leakage tests:**
    ```bash
    pytest
    ```
 
 3. **Scan live open Kalshi tennis markets (read-only, no API key needed):**
    ```bash
-   python3 -m src.kalshi_client
-   ```
-   Or save a UTC-timestamped raw JSON snapshot into `data/raw/`:
-   ```bash
    python3 -m src.kalshi_client --save
    ```
+   Optional flags: `--limit 25`, `--series KXATPMATCH KXWTAMATCH`, `--include-doubles`.
 
-   Useful optional flags:
-   - `--limit 25` — show only the top 25 markets (sorted by volume, then tightest spread)
-   - `--series KXATPMATCH KXWTAMATCH` — scan specific series tickers only
-   - `--include-doubles` — include doubles match series in addition to singles
+4. **Build historical ATP/WTA dataset & run the chronological Elo backtest (Milestone 2):**
+   ```bash
+   python3 -m src.data_loader
+   python3 -m src.backtest
+   ```
+   This writes a full out-of-sample comparison against Pinnacle closing odds and a `backtest-audit` scorecard to `reports/milestone2_backtest.md`.
 
 ## Key Kalshi Rules Modeled Here
 
