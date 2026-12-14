@@ -149,6 +149,11 @@ class KalshiPublicClient:
 
         return events
 
+    def fetch_market(self, ticker: str) -> dict[str, Any]:
+        """Fetch a single Kalshi market object by ticker (strictly read-only GET)."""
+        payload = self._get(f"/markets/{ticker}")
+        return payload.get("market") or payload
+
     def scan_open_tennis_markets(
         self,
         series_tickers: list[str] | None = None,
