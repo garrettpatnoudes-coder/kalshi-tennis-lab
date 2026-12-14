@@ -1,0 +1,21 @@
+{
+  "_comment": "Manual player-name overrides mapping Kalshi full names to historical Elo database names (scoped by tour: ATP or WTA). Add entries whenever `python3 -m src.paper_trader --scan` reports recurring unmatched or ambiguous names.",
+  "ATP": {
+    "Jeffrey John Wolf": "J J Wolf",
+    "J.J. Wolf": "J J Wolf",
+    "JJ Wolf": "J J Wolf",
+    "Alexandr Shevchenko": "Alexander Shevchenko",
+    "Christopher O'Connell": "Christopher Oconnell",
+    "Mackenzie McDonald": "Mackenzie Mcdonald",
+    "Tomas Martin Etcheverry": "Tomas Martin Etcheverry",
+    "Juan Manuel Cerundolo": "Juan Manuel Cerundolo",
+    "Botic van de Zandschulp": "Botic Van De Zandschulp",
+    "Felix Auger-Aliassime": "Felix Auger Aliassime"
+  },
+  "WTA": {
+    "Elena-Gabriela Ruse": "Elena Gabriela Ruse",
+    "Anna Karolina Schmiedlova": "Anna Karolina Schmiedlova",
+    "Maria Lourdes Carle": "Maria Lourdes Carle",
+    "Beatriz Haddad Maia": "Beatriz Haddad Maia"
+  }
+}
