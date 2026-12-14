@@ -38,6 +38,7 @@ from typing import Any
 
 try:
     from src.data_loader import (
+        DEFAULT_FULL_PROCESSED_PATH,
         DEFAULT_PROCESSED_PATH,
         NormalizedMatch,
         build_dataset,
@@ -45,6 +46,7 @@ try:
     )
     from src.elo_model import (
         DEFAULT_V2_FEATURES,
+        DEFAULT_V3_FEATURES,
         EloConfig,
         EvaluatedMatch,
         LogisticCalibrator,
@@ -55,6 +57,7 @@ try:
     from src.player_matcher import DEFAULT_ALIASES_PATH, MatchResult, PlayerNameMatcher
 except ImportError:  # Allows direct execution via `python3 src/paper_trader.py`
     from data_loader import (
+        DEFAULT_FULL_PROCESSED_PATH,
         DEFAULT_PROCESSED_PATH,
         NormalizedMatch,
         build_dataset,
@@ -62,6 +65,7 @@ except ImportError:  # Allows direct execution via `python3 src/paper_trader.py`
     )
     from elo_model import (
         DEFAULT_V2_FEATURES,
+        DEFAULT_V3_FEATURES,
         EloConfig,
         EvaluatedMatch,
         LogisticCalibrator,
@@ -304,13 +308,61 @@ def extract_players_from_event_market(
     return player_a, ""
 
 
+def infer_match_tier(display_tour: str) -> str:
+    """Map display tour label (``ATP``, ``ATP_CHALLENGER``, ``ITF_M``, etc.) to Elo ``match_tier``."""
+    dt = display_tour.upper()
+    if "CHALLENGER" in dt:
+        return "Challenger"
+    if "ITF" in dt:
+        return "ITF"
+    return "Tour"
+
+
+def _strip_tourney_prefix(name: str) -> str:
+    cleaned = name.strip().lower()
+    cleaned = re.sub(
+        r"^(?:atp challenger |wta challenger |atp |wta |itf |ch |m15 |m25 |w15 |w25 |w35 |w50 |w60 |w75 |w100 )",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"\s+(?:ch|itf|qual|q|\d+)$", "", cleaned).strip()
+    return cleaned
+
+
 def build_tournament_surface_lookup(matches: list[NormalizedMatch]) -> dict[str, str]:
-    """Build a lowercase tournament-name -> surface lookup from historical matches + known stops."""
-    lookup: dict[str, str] = dict(KNOWN_TOURNAMENT_SURFACES)
+    """Build a lowercase tournament-name -> surface lookup from historical matches + known stops.
+
+    Uses exact tournament names plus unambiguous (>=80% consistent) prefix-stripped
+    Challenger/ITF city names so multi-surface venues are never misclassified.
+    """
+    exact_counts: dict[str, Counter[str]] = {}
+    city_counts: dict[str, Counter[str]] = {}
     for m in matches:
-        name = (m.tourney_name or "").strip().lower()
-        if name and m.surface in ("Hard", "Clay", "Grass"):
-            lookup[name] = m.surface
+        if m.surface not in ("Hard", "Clay", "Grass"):
+            continue
+        raw = (m.tourney_name or "").strip().lower()
+        if not raw:
+            continue
+        exact_counts.setdefault(raw, Counter())[m.surface] += 1
+        city = _strip_tourney_prefix(raw)
+        if len(city) >= 4:
+            city_counts.setdefault(city, Counter())[m.surface] += 1
+
+    lookup: dict[str, str] = {}
+    for city, cnts in city_counts.items():
+        top_surf, top_n = cnts.most_common(1)[0]
+        total = sum(cnts.values())
+        if top_n / total >= 0.80:
+            lookup[city] = top_surf
+
+    for raw, cnts in exact_counts.items():
+        top_surf, top_n = cnts.most_common(1)[0]
+        total = sum(cnts.values())
+        if top_n / total >= 0.75:
+            lookup[raw] = top_surf
+
+    # Verified static seeds take highest precedence for famous stops
+    lookup.update(KNOWN_TOURNAMENT_SURFACES)
     return lookup
 
 
@@ -319,10 +371,13 @@ def infer_surface_from_market(
     market: dict[str, Any],
     surface_lookup: dict[str, str],
 ) -> str | None:
-    """Safely detect Hard/Clay/Grass from rules_primary/event metadata, else return None."""
+    """Safely detect Hard/Clay/Grass from rules_primary tournament metadata, else return None.
+
+    Uses strict word-boundary matching restricted to the tournament clause (never player
+    names or substrings like ``'halle'`` inside ``'challenger'``).
+    """
     rp = (market.get("rules_primary") or "").lower()
     ev_title = (event.get("title") or "").lower()
-    text = f"{rp} {ev_title}"
 
     # Direct tournament clause extraction ("in the 2026 ATP Challenger La Paz Round Of 32")
     clause_match = re.search(
@@ -330,16 +385,22 @@ def infer_surface_from_market(
         rp,
     )
     if clause_match:
-        tourney = clause_match.group(1).strip()
-        for prefix in ("atp challenger ", "wta challenger ", "atp ", "wta ", "m15 ", "m25 ", "w15 ", "w35 ", "w50 ", "w75 ", "w100 "):
-            if tourney.startswith(prefix):
-                tourney = tourney[len(prefix) :].strip()
-        if tourney in surface_lookup:
-            return surface_lookup[tourney]
+        raw_tourney = clause_match.group(1).strip()
+        if raw_tourney in surface_lookup:
+            return surface_lookup[raw_tourney]
+        stripped = _strip_tourney_prefix(raw_tourney)
+        if stripped in surface_lookup:
+            return surface_lookup[stripped]
 
-    # Longest keyword match against verified tournament names (avoid short accidental matches)
+        # Word-boundary fallback strictly inside the stripped tournament name
+        for venue in sorted(surface_lookup, key=len, reverse=True):
+            if len(venue) >= 5 and re.search(rf"(?<![a-z0-9]){re.escape(venue)}(?![a-z0-9])", stripped):
+                return surface_lookup[venue]
+        return None
+
+    # Only if rules_primary had no "in the <tournament>" clause, check event title with word boundaries
     for venue in sorted(surface_lookup, key=len, reverse=True):
-        if len(venue) >= 5 and venue in text:
+        if len(venue) >= 5 and re.search(rf"(?<![a-z0-9]){re.escape(venue)}(?![a-z0-9])", ev_title):
             return surface_lookup[venue]
 
     return None
@@ -357,27 +418,32 @@ def infer_best_of(tour: str, rules_primary: str) -> int:
     return 3
 
 
-def load_live_v2_engine(
-    processed_path: Path = DEFAULT_PROCESSED_PATH,
+def load_live_v3_engine(
+    processed_path: Path = DEFAULT_FULL_PROCESSED_PATH,
     aliases_path: Path = DEFAULT_ALIASES_PATH,
     config: PaperTraderConfig | None = None,
 ) -> tuple[SurfaceEloModel, LogisticCalibrator, PlayerNameMatcher, dict[str, str], str]:
-    """Load historical matches, warm up V2 Elo, fit calibration strictly on past matches, and build matcher."""
+    """Load multi-tier history, warm up V3 Elo, fit calibration strictly on past matches, and build matcher."""
     cfg = config or PaperTraderConfig()
     if not processed_path.exists():
-        matches, _ = build_dataset(output_path=processed_path)
+        tiers_mode = "all" if processed_path == DEFAULT_FULL_PROCESSED_PATH else "tour"
+        matches, _ = build_dataset(tiers=tiers_mode, output_path=processed_path)
     else:
         matches = load_normalized_matches(processed_path)
 
-    elo_cfg = EloConfig.v2_default()
+    elo_cfg = EloConfig.v3_default()
     model = SurfaceEloModel(elo_cfg)
-    evaluated = model.evaluate_chronologically(matches)
+    has_tour = any(m.match_tier == "Tour" for m in matches)
+    evaluated = model.evaluate_chronologically(
+        matches, record_tiers=("Tour",) if has_tour else None
+    )
 
+    # Fit V3 calibration strictly on past non-walkover Tour matches (high box-score fidelity)
     train_slice = [
         e for e in evaluated if e.match.tourney_date >= cfg.cal_train_start and not e.match.is_walkover
     ]
     calibrator = LogisticCalibrator(
-        feature_names=DEFAULT_V2_FEATURES,
+        feature_names=DEFAULT_V3_FEATURES,
         l2_reg=cfg.l2_reg,
         layoff_threshold_days=elo_cfg.layoff_threshold_days,
     ).fit(train_slice)
@@ -394,7 +460,11 @@ def load_live_v2_engine(
     return model, calibrator, matcher, surface_lookup, latest_date
 
 
-def predict_live_v2_probability(
+# Backward-compatible alias for Milestone 4 callers
+load_live_v2_engine = load_live_v3_engine
+
+
+def predict_live_v3_probability(
     model: SurfaceEloModel,
     calibrator: LogisticCalibrator,
     elo_tour: str,
@@ -403,8 +473,9 @@ def predict_live_v2_probability(
     surface: str,
     best_of: int,
     match_date: str,
+    match_tier: str = "Tour",
 ) -> tuple[float, Any, Any]:
-    """Generate a strictly pre-match calibrated V2 probability ``P(player_a wins)``."""
+    """Generate a strictly pre-match calibrated V3 probability ``P(player_a wins)``."""
     pred = model.predict_match(
         tour=elo_tour,
         player_a=player_a_elo_name,
@@ -412,6 +483,7 @@ def predict_live_v2_probability(
         surface=surface,
         best_of=best_of,
         match_date=match_date,
+        match_tier=match_tier,
     )
     ctx_a = pred.player_a_context
     ctx_b = pred.player_b_context
@@ -419,6 +491,7 @@ def predict_live_v2_probability(
     dummy_match = NormalizedMatch(
         match_id="live",
         tour=elo_tour,
+        match_tier=match_tier,
         tourney_date=match_date,
         match_date=match_date,
         tourney_id="live",
@@ -460,9 +533,25 @@ def predict_live_v2_probability(
         loser_matches_last_14d=ctx_b.matches_last_14d if ctx_b else 0,
         winner_sets_last_14d=ctx_a.sets_last_14d if ctx_a else 0,
         loser_sets_last_14d=ctx_b.sets_last_14d if ctx_b else 0,
+        winner_games_elo=ctx_a.games_elo if ctx_a else pred.player_a_overall_elo,
+        loser_games_elo=ctx_b.games_elo if ctx_b else pred.player_b_overall_elo,
+        winner_games_matches=ctx_a.games_matches if ctx_a else 0,
+        loser_games_matches=ctx_b.games_matches if ctx_b else 0,
+        winner_hold_rating=ctx_a.shrunk_hold_rating if ctx_a else 0.0,
+        loser_hold_rating=ctx_b.shrunk_hold_rating if ctx_b else 0.0,
+        winner_break_rating=ctx_a.shrunk_break_rating if ctx_a else 0.0,
+        loser_break_rating=ctx_b.shrunk_break_rating if ctx_b else 0.0,
+        winner_svpt_rating=ctx_a.shrunk_svpt_rating if ctx_a else 0.0,
+        loser_svpt_rating=ctx_b.shrunk_svpt_rating if ctx_b else 0.0,
+        winner_retpt_rating=ctx_a.shrunk_retpt_rating if ctx_a else 0.0,
+        loser_retpt_rating=ctx_b.shrunk_retpt_rating if ctx_b else 0.0,
     )
-    prob_v2 = calibrator.predict_prob_winner(ev)
-    return prob_v2, ctx_a, ctx_b
+    prob_v3 = calibrator.predict_prob_winner(ev)
+    return prob_v3, ctx_a, ctx_b
+
+
+# Backward-compatible alias for Milestone 4 callers
+predict_live_v2_probability = predict_live_v3_probability
 
 
 def _evaluate_coverage(
@@ -520,7 +609,7 @@ def run_scan(
     scan_date_str = ts_dt.date().isoformat()
 
     if model is None or calibrator is None or matcher is None or surface_lookup is None:
-        model, calibrator, matcher, surface_lookup, latest_hist_date = load_live_v2_engine(config=cfg)
+        model, calibrator, matcher, surface_lookup, latest_hist_date = load_live_v3_engine(config=cfg)
 
     kalshi = client or KalshiPublicClient()
     snapshot = kalshi.scan_open_tennis_markets(
@@ -543,6 +632,7 @@ def run_scan(
             fee_mult = float(meta.get("fee_multiplier") if meta.get("fee_multiplier") is not None else 1.0)
             maker_mult = fee_mult if fee_type == "quadratic_with_maker_fees" else 0.0
             display_tour, elo_tour = infer_tour_and_elo_pool(series_ticker)
+            match_tier = infer_match_tier(display_tour)
 
             for event in events:
                 event_ticker = str(event.get("event_ticker") or "")
@@ -589,7 +679,7 @@ def run_scan(
                     if coverage_status == "matched":
                         assert res_a.matched_name and res_b.matched_name and surface
                         best_of = infer_best_of(display_tour, rules_primary)
-                        model_prob_v2, ctx_a, _ = predict_live_v2_probability(
+                        model_prob_v2, ctx_a, _ = predict_live_v3_probability(
                             model=model,
                             calibrator=calibrator,
                             elo_tour=elo_tour,
@@ -598,6 +688,7 @@ def run_scan(
                             surface=surface,
                             best_of=best_of,
                             match_date=scan_date_str,
+                            match_tier=match_tier,
                         )
                         if yes_ask is not None and 0.01 <= yes_ask <= 0.99:
                             edge_taker = expected_value_per_contract(
@@ -955,12 +1046,12 @@ def generate_live_scoreboard_markdown(
         "",
         "| Forecaster (Settled Binary Paper-Traded Markets) | Settled Markets | Brier Score |",
         "| :--- | ---: | ---: |",
-        f"| 1. Raw V2 Calibrated Elo | {len(raw_v2_pairs):,} | {_fmt_brier(brier_raw_v2)} |",
-        f"| 2. V2 Elo + Context Scout (excl. `skip`) | {len(scout_pairs):,} | {_fmt_brier(brier_scout)} |",
+        f"| 1. Raw V3 Calibrated Elo | {len(raw_v2_pairs):,} | {_fmt_brier(brier_raw_v2)} |",
+        f"| 2. V3 Elo + Context Scout (excl. `skip`) | {len(scout_pairs):,} | {_fmt_brier(brier_scout)} |",
         f"| 3. Kalshi Pre-Settlement Price | {len(kalshi_pairs):,} | {_fmt_brier(brier_kalshi)} |",
         "",
         f"- **All settled matched snapshots (N={len(snap_v2_pairs):,}):** "
-        f"Raw V2 Elo Brier = `{_fmt_brier(_brier(snap_v2_pairs))}` | "
+        f"Raw V3 Elo Brier = `{_fmt_brier(_brier(snap_v2_pairs))}` | "
         f"Kalshi Market Brier = `{_fmt_brier(_brier(snap_kalshi_pairs))}`.",
         f"- **Snapshot database totals:** {int(snap_summary['total'] or 0):,} snapshots logged "
         f"({int(snap_summary['matched'] or 0):,} matched to Elo DB, {int(snap_summary['settled'] or 0):,} settled).",
@@ -986,7 +1077,7 @@ def generate_live_scoreboard_markdown(
     ]
 
     if open_trades:
-        lines.append("| Trade ID | Ticker | Match (`Yes` Side) | Order | Entry | Model V2 | Edge/c | Scout |")
+        lines.append("| Trade ID | Ticker | Match (`Yes` Side) | Order | Entry | Model V3 | Edge/c | Scout |")
         lines.append("| ---: | :--- | :--- | :---: | ---: | ---: | ---: | :---: |")
         for r in open_trades[:25]:
             lines.append(
@@ -1198,7 +1289,7 @@ def _print_scan_summary(result: dict[str, Any]) -> None:
         print(
             f"  [#{t['trade_id']}] {t['market_ticker']} | {t['player_a']} vs {t['player_b']} ({t['surface']}) | "
             f"{t['order_type'].upper()} @ ${t['entry_price']:.2f} (fee ${t['entry_fee']:.2f}) | "
-            f"V2={t['model_prob_v2']:.1%} vs Mid={t['market_mid_prob']:.1%} | Edge=${t['edge_per_contract']:+.3f}/c"
+            f"V3={t['model_prob_v2']:.1%} vs Mid={t['market_mid_prob']:.1%} | Edge=${t['edge_per_contract']:+.3f}/c"
         )
 
     if result["top_unmatched"]:
@@ -1266,8 +1357,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"  Scoreboard updated: {result['scoreboard_path']}")
         print(
-            f"  Running Brier -> Raw V2: {m['brier_raw_v2']} | "
-            f"V2+Scout: {m['brier_scout']} | Kalshi: {m['brier_kalshi']}"
+            f"  Running Brier -> Raw V3: {m['brier_raw_v2']} | "
+            f"V3+Scout: {m['brier_scout']} | Kalshi: {m['brier_kalshi']}"
         )
         return 0
 

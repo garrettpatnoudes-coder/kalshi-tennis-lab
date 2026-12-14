@@ -581,6 +581,31 @@ def test_scout_verdict_and_mocked_settlement_grades_pnl_and_brier_scoreboard(tmp
     assert metrics["taker_scout"]["net"] > metrics["taker_all"]["net"]
 
     md_text = scoreboard_path.read_text(encoding="utf-8")
-    assert "Raw V2 Calibrated Elo" in md_text
-    assert "V2 Elo + Context Scout" in md_text
+    assert "Raw V3 Calibrated Elo" in md_text
+    assert "V3 Elo + Context Scout" in md_text
     assert "Kalshi Pre-Settlement Price" in md_text
+
+
+def test_infer_surface_never_false_matches_substrings_or_player_surnames() -> None:
+    from src.paper_trader import infer_surface_from_market
+
+    lookup = {"halle": "Grass", "colombo": "Clay", "la paz": "Clay"}
+    # Unknown tournament "Guanzate" with "Challenger" (contains "halle") and player "Andrea Colombo"
+    event = {"title": "Oliver Bonding vs Andrea Colombo"}
+    market = {
+        "rules_primary": (
+            "If Andrea Colombo wins the Oliver Bonding vs Andrea Colombo professional men's tennis match "
+            "in the 2026 ATP Challenger Guanzate Qualification Final, then the market resolves to Yes."
+        )
+    }
+    assert infer_surface_from_market(event, market, lookup) is None
+
+    # Known tournament still matches cleanly
+    known_market = {
+        "rules_primary": (
+            "If Andrea Colombo wins the Oliver Bonding vs Andrea Colombo professional men's tennis match "
+            "in the 2026 ATP Challenger La Paz Round Of 32, then the market resolves to Yes."
+        )
+    }
+    assert infer_surface_from_market(event, known_market, lookup) == "Clay"
+

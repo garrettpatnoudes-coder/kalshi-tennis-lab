@@ -16,11 +16,15 @@ from src.backtest import (
 from src.data_loader import (
     NormalizedMatch,
     de_vig_odds,
+    deduplicate_matches,
     detect_retirement_and_walkover,
     normalize_surface,
+    parse_games_from_score,
+    parse_serve_box_score,
 )
 from src.elo_model import (
     DEFAULT_V2_FEATURES,
+    DEFAULT_V3_FEATURES,
     EloConfig,
     EvaluatedMatch,
     LogisticCalibrator,
@@ -617,3 +621,346 @@ class TestDataAndBacktestMath:
         assert filtered.skipped_recent_retirement == 1
         assert filtered.skipped_long_layoff == 1
         assert filtered.trades[0].match_id == "m_4"
+
+
+class TestModelV3AndMultiTierHygiene:
+    """Milestone 5 V3 tests: games-margin, nullable serve/return stats, tier scaling, dedup, and anti-leakage."""
+
+    def test_parse_games_from_score_and_strict_nullable_serve_box_score(self) -> None:
+        assert parse_games_from_score("6-1 6-2") == (12, 3)
+        assert parse_games_from_score("7-6(4) 6-7(8) 7-6(5)") == (20, 19)
+        assert parse_games_from_score("6-1 3-6 [10-7]") == (10, 7)
+        assert parse_games_from_score("W/O", is_walkover=True) == (None, None)
+
+        # Blank or zero-placeholder telemetry MUST stay None (NEVER .fillna(0)!)
+        blank = parse_serve_box_score({"w_svpt": "", "w_1stWon": "", "w_2ndWon": "", "w_SvGms": ""})
+        assert all(v is None for v in blank.values())
+
+        # Partial TML-style row with w_SvGms=0 placeholder: keeps valid svpt, drops SvGms=0 to None!
+        tml_partial = parse_serve_box_score(
+            {
+                "w_svpt": "65",
+                "w_1stWon": "32",
+                "w_2ndWon": "14",
+                "w_SvGms": "0",
+                "w_bpSaved": "0",
+                "w_bpFaced": "0",
+                "l_svpt": "0",
+                "l_1stWon": "0",
+                "l_2ndWon": "0",
+                "l_SvGms": "10",
+                "l_bpSaved": "3",
+                "l_bpFaced": "5",
+            }
+        )
+        assert tml_partial["w_svpt"] == 65
+        assert tml_partial["w_sv_gms"] is None
+        assert tml_partial["l_svpt"] is None
+        assert tml_partial["l_sv_gms"] == 10
+
+    def test_games_margin_distinguishes_blowout_from_tiebreak_coinflip(self) -> None:
+        m_blowout = SurfaceEloModel(EloConfig.v3_default())
+        m_tight = SurfaceEloModel(EloConfig.v3_default())
+
+        m_blowout.update_match(
+            "ATP",
+            winner="Alpha",
+            loser="Beta",
+            surface="Hard",
+            match_date="2024-03-01",
+            score="6-1 6-2",
+            winner_games=12,
+            loser_games=3,
+        )
+        m_tight.update_match(
+            "ATP",
+            winner="Alpha",
+            loser="Beta",
+            surface="Hard",
+            match_date="2024-03-01",
+            score="7-6(5) 6-7(4) 7-6(6)",
+            winner_games=20,
+            loser_games=19,
+        )
+
+        # Win/loss overall Elo is identical for both matches, while Games-Margin Elo rewards the blowout!
+        snap_blow = m_blowout.get_player_snapshot("ATP", "Alpha")
+        snap_tight = m_tight.get_player_snapshot("ATP", "Alpha")
+        assert snap_blow.overall_elo == pytest.approx(snap_tight.overall_elo, abs=1e-12)
+        assert snap_blow.games_elo > snap_tight.games_elo + 20.0
+
+    def test_missing_box_score_stats_never_mutate_serve_or_return_ratings(self) -> None:
+        model = SurfaceEloModel(EloConfig.v3_default())
+
+        # Match 1 WITH valid serve/return telemetry
+        model.update_match(
+            "ATP",
+            winner="BigServer",
+            loser="Returner",
+            surface="Hard",
+            match_date="2024-03-01",
+            score="6-4 6-4",
+            winner_games=12,
+            loser_games=8,
+            w_svpt=60,
+            w_1st_won=35,
+            w_2nd_won=13,
+            w_sv_gms=10,
+            w_bp_saved=2,
+            w_bp_faced=2,
+            l_svpt=64,
+            l_1st_won=26,
+            l_2nd_won=10,
+            l_sv_gms=10,
+            l_bp_saved=3,
+            l_bp_faced=5,
+        )
+        after_m1 = model.get_player_snapshot("ATP", "BigServer")
+        assert after_m1.hold_matches == 1
+        assert after_m1.svpt_matches == 1
+        assert after_m1.serve_hold_rating > 0.0
+        assert after_m1.svpt_rating > 0.0
+
+        # Match 2 WITHOUT box-score stats (all None, e.g. lower ITF draw) -> MUST NOT touch serve/return state!
+        model.update_match(
+            "ATP",
+            winner="BigServer",
+            loser="ITFPlayer",
+            surface="Hard",
+            match_date="2024-03-05",
+            score="6-3 6-3",
+            winner_games=12,
+            loser_games=6,
+            match_tier="ITF",
+        )
+        after_m2 = model.get_player_snapshot("ATP", "BigServer")
+        assert after_m2.hold_matches == 1
+        assert after_m2.svpt_matches == 1
+        assert after_m2.serve_hold_rating == after_m1.serve_hold_rating
+        assert after_m2.return_break_rating == after_m1.return_break_rating
+        assert after_m2.svpt_rating == after_m1.svpt_rating
+        assert after_m2.retpt_rating == after_m1.retpt_rating
+
+    def test_tier_scaling_anchors_itf_players_and_prevents_upward_layoff_drift(self) -> None:
+        cfg = EloConfig.v3_default()
+        m_tour = SurfaceEloModel(cfg)
+        m_itf = SurfaceEloModel(cfg)
+
+        for i in range(10):
+            m_tour.update_match(
+                "ATP",
+                winner="TourPro",
+                loser=f"TOpp {i}",
+                surface="Hard",
+                match_date="2024-01-10",
+                match_tier="Tour",
+            )
+            m_itf.update_match(
+                "ATP",
+                winner="ITFGrinder",
+                loser=f"IOpp {i}",
+                surface="Hard",
+                match_date="2024-01-10",
+                match_tier="ITF",
+            )
+
+        snap_tour = m_tour.get_player_snapshot("ATP", "TourPro")
+        snap_itf = m_itf.get_player_snapshot("ATP", "ITFGrinder")
+        assert snap_itf.anchor_elo == pytest.approx(1250.0)
+        assert snap_tour.anchor_elo == pytest.approx(1500.0)
+        # 10 isolated ITF wins must remain far below 10 Tour wins
+        assert snap_itf.overall_elo < snap_tour.overall_elo - 250.0
+
+        # Long 200-day layoff for an ITF player below 1500 must pull toward their 1250 anchor, NEVER up toward 1500!
+        m_itf_weak = SurfaceEloModel(cfg)
+        m_itf_weak.update_match(
+            "ATP",
+            winner="Opp",
+            loser="ITFLoser",
+            surface="Hard",
+            match_date="2024-01-10",
+            match_tier="ITF",
+        )
+        pre_layoff = m_itf_weak.get_player_snapshot("ATP", "ITFLoser").overall_elo
+        assert pre_layoff < 1250.0
+        eff_after_layoff, _, _ = m_itf_weak.effective_rating(
+            "ATP", "ITFLoser", "Hard", match_date="2024-09-01", match_tier="ITF"
+        )
+        assert pre_layoff < eff_after_layoff <= 1250.0
+
+    def test_deduplicate_matches_removes_cross_source_dupes_but_preserves_same_week_rematches(self) -> None:
+        # Legitimate same-archive rematch 2 days apart (Qualifying Q3 -> Main draw R32 Lucky Loser!)
+        q3 = NormalizedMatch(
+            match_id="atp_qual_chall_2024_t1_1",
+            tour="ATP",
+            match_tier="Qualifying",
+            tourney_date="2024-05-01",
+            match_date="2024-05-01",
+            tourney_id="2024-t1",
+            tourney_name="Rome",
+            round="Q3",
+            round_order=2,
+            match_num=1,
+            surface="Clay",
+            best_of=3,
+            winner="Player A",
+            loser="Player B",
+            score="6-4 6-4",
+            is_retirement=False,
+            is_walkover=False,
+        )
+        r32_sackmann = NormalizedMatch(
+            match_id="atp_2024_t1_20",
+            tour="ATP",
+            match_tier="Tour",
+            tourney_date="2024-05-01",
+            match_date="2024-05-03",
+            tourney_id="2024-t1",
+            tourney_name="Rome",
+            round="R32",
+            round_order=4,
+            match_num=20,
+            surface="Clay",
+            best_of=3,
+            winner="Player A",
+            loser="Player B",
+            score="6-3 6-2",
+            is_retirement=False,
+            is_walkover=False,
+            market_winner_prob=0.62,
+            w_svpt=60,
+            w_1st_won=30,
+            w_2nd_won=14,
+        )
+        # Cross-source duplicate of r32 from TML ongoing feed 1 day offset (less rich -> must be dropped!)
+        r32_tml_dupe = NormalizedMatch(
+            match_id="atp_tml_ongoing_2024_t1_99",
+            tour="ATP",
+            match_tier="Tour",
+            tourney_date="2024-05-01",
+            match_date="2024-05-02",
+            tourney_id="2024-t1",
+            tourney_name="Rome",
+            round="R32",
+            round_order=4,
+            match_num=99,
+            surface="Clay",
+            best_of=3,
+            winner="Player A",
+            loser="Player B",
+            score="6-3 6-2",
+            is_retirement=False,
+            is_walkover=False,
+        )
+
+        deduped, removed = deduplicate_matches([q3, r32_sackmann, r32_tml_dupe])
+        assert removed == 1
+        assert {m.match_id for m in deduped} == {"atp_qual_chall_2024_t1_1", "atp_2024_t1_20"}
+
+    def test_v3_full_pipeline_is_bit_for_bit_leak_free(self) -> None:
+        """Flipping future match outcomes, game scores, and serve stats changes zero earlier V3 predictions."""
+        players = ["P1", "P2", "P3", "P4", "P5", "P6"]
+        surfaces = ["Hard", "Clay", "Grass"]
+        tiers = ["Tour", "Challenger", "Tour", "ITF", "Tour"]
+        base_date = date(2021, 1, 1)
+
+        orig: list[NormalizedMatch] = []
+        for i in range(50):
+            day_offset = i * 18 if i < 35 else i * 18 + 90
+            d_str = (base_date + timedelta(days=day_offset)).isoformat()
+            w = players[i % len(players)]
+            l = players[(i + 1 + (i // 4)) % len(players)]
+            if w == l:
+                l = players[(i + 2) % len(players)]
+            tier = tiers[i % len(tiers)]
+            has_box = tier != "ITF"
+            orig.append(
+                NormalizedMatch(
+                    match_id=f"v3_{i + 1}",
+                    tour="ATP",
+                    match_tier=tier,
+                    tourney_date=d_str,
+                    match_date=d_str,
+                    tourney_id=f"{d_str[:4]}-t{i // 4}",
+                    tourney_name="Test Open",
+                    round="R32",
+                    round_order=4,
+                    match_num=i + 1,
+                    surface=surfaces[i % 3],
+                    best_of=5 if i % 8 == 0 else 3,
+                    winner=w,
+                    loser=l,
+                    score="6-2 6-3" if i % 2 == 0 else "7-6(4) 6-4",
+                    winner_games=12 if i % 2 == 0 else 13,
+                    loser_games=5 if i % 2 == 0 else 10,
+                    is_retirement=(i == 14),
+                    is_walkover=(i == 42),
+                    w_svpt=62 if has_box else None,
+                    w_1st_won=33 if has_box else None,
+                    w_2nd_won=14 if has_box else None,
+                    w_sv_gms=10 if has_box else None,
+                    w_bp_saved=3 if has_box else None,
+                    w_bp_faced=4 if has_box else None,
+                    l_svpt=66 if has_box else None,
+                    l_1st_won=25 if has_box else None,
+                    l_2nd_won=11 if has_box else None,
+                    l_sv_gms=10 if has_box else None,
+                    l_bp_saved=2 if has_box else None,
+                    l_bp_faced=6 if has_box else None,
+                )
+            )
+
+        # Mutate the last 10 matches completely (flip winner, game margins, serve stats, tiers!)
+        mutated = list(orig[:40])
+        for m in orig[40:]:
+            mutated.append(
+                NormalizedMatch(
+                    match_id=m.match_id,
+                    tour=m.tour,
+                    match_tier="Tour",
+                    tourney_date=m.tourney_date,
+                    match_date=m.match_date,
+                    tourney_id=m.tourney_id,
+                    tourney_name=m.tourney_name,
+                    round=m.round,
+                    round_order=m.round_order,
+                    match_num=m.match_num,
+                    surface="Clay" if m.surface != "Clay" else "Hard",
+                    best_of=3,
+                    winner=m.loser,
+                    loser=m.winner,
+                    score="6-0 6-0",
+                    winner_games=12,
+                    loser_games=0,
+                    is_retirement=False,
+                    is_walkover=False,
+                    w_svpt=48,
+                    w_1st_won=30,
+                    w_2nd_won=12,
+                    w_sv_gms=6,
+                    w_bp_saved=0,
+                    w_bp_faced=0,
+                    l_svpt=52,
+                    l_1st_won=10,
+                    l_2nd_won=5,
+                    l_sv_gms=6,
+                    l_bp_saved=0,
+                    l_bp_faced=6,
+                )
+            )
+
+        def run_v3(seq: list[NormalizedMatch]) -> tuple[dict[str, float], list[EvaluatedMatch]]:
+            raw = SurfaceEloModel(EloConfig.v3_default()).evaluate_chronologically(seq)
+            cal = LogisticCalibrator(feature_names=DEFAULT_V3_FEATURES, l2_reg=5.0).fit(raw[:30])
+            return dict(cal.weights), cal.transform(raw)
+
+        w_orig, out_orig = run_v3(orig)
+        w_mut, out_mut = run_v3(mutated)
+
+        assert w_orig == w_mut
+        for idx in range(40):
+            assert out_orig[idx].prob_winner == out_mut[idx].prob_winner
+            assert out_orig[idx].winner_games_elo == out_mut[idx].winner_games_elo
+            assert out_orig[idx].winner_hold_rating == out_mut[idx].winner_hold_rating
+            assert out_orig[idx].winner_svpt_rating == out_mut[idx].winner_svpt_rating
+

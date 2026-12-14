@@ -17,20 +17,22 @@ kalshi-tennis-lab/
 ├── src/
 │   ├── fees.py                      # Kalshi taker/maker fee, break-even, and EV math
 │   ├── kalshi_client.py             # Read-only public Kalshi tennis market scanner
-│   ├── data_loader.py               # Historical ATP/WTA match & Pinnacle odds loader
-│   ├── elo_model.py                 # Leak-free overall + surface-specific Elo engine (V1/V2)
-│   ├── backtest.py                  # Chronological walk-forward backtester & audit report
+│   ├── data_loader.py               # Multi-tier ATP/WTA/Challenger/ITF + serve/return & odds loader
+│   ├── elo_model.py                 # Leak-free Elo engine (V1/V2/V3: games-margin, serve/return, tiers)
+│   ├── backtest.py                  # Chronological walk-forward backtester, ablations & audit report
 │   ├── player_matcher.py            # High-precision Kalshi-to-Elo player name matcher
-│   └── paper_trader.py              # Live SQLite snapshot logger, paper ledger & settlement grader
+│   ├── paper_trader.py              # Live SQLite snapshot logger, paper ledger & settlement grader
+│   └── ledger_sync.py               # Persistent SQLite & scoreboard sync via dedicated ledger-data branch
 ├── tests/
 │   ├── test_fees.py                 # Unit tests for Kalshi fee and EV math
-│   ├── test_elo.py                  # Unit + anti-leakage tests for Elo V1/V2 & backtester
+│   ├── test_elo.py                  # Unit + bit-for-bit anti-leakage tests for Elo V1/V2/V3
 │   ├── test_player_matcher.py       # Unit tests for name matching & manual aliases
-│   └── test_paper_trader.py         # Offline SQLite scan, anti-trap, scout & settlement tests
+│   ├── test_paper_trader.py         # Offline SQLite scan, anti-trap, scout & settlement tests
+│   └── test_ledger_sync.py          # End-to-end tests for ledger-data branch sync
 ├── data/
 │   ├── raw/                         # Cached raw snapshots & historical downloads (gitignored)
-│   └── processed/                   # Normalized dataset (gitignored) + tracked player_aliases.json
-├── ledger/                          # Local SQLite ledger ledger/paper_trades.db (gitignored)
+│   └── processed/                   # Normalized datasets (gitignored) + tracked player_aliases.json
+├── ledger/                          # Local SQLite ledger ledger/paper_trades.db (gitignored on main)
 ├── reports/                         # Backtest reports & live_scoreboard.md
 ├── pytest.ini                       # Pytest configuration so `pytest` finds `src/`
 └── requirements.txt
@@ -48,9 +50,12 @@ kalshi-tennis-lab/
    pytest
    ```
 
-3. **Daily Paper-Trading Workflow (Milestone 4 — Strictly Paper Only):**
+3. **Daily Paper-Trading Workflow (Strictly Paper Only + Cloud `/schedule` Sync):**
    ```bash
-   # Step A: Scan live Kalshi markets, log snapshots to SQLite, and flag V2 candidates
+   # Pull latest ledger/paper_trades.db from dedicated `ledger-data` branch
+   python3 -m src.ledger_sync --pull
+
+   # Step A: Scan live Kalshi markets with Model V3, log snapshots to SQLite, and flag candidates
    python3 -m src.paper_trader --scan
 
    # Step B: Inspect pending candidates & record Context Scout verdicts
@@ -59,14 +64,18 @@ kalshi-tennis-lab/
 
    # Step C: Settle finished markets & update reports/live_scoreboard.md
    python3 -m src.paper_trader --settle
+
+   # Push updated ledger & scoreboard ONLY to `ledger-data` (never touches `main`)
+   python3 -m src.ledger_sync --push
    ```
 
-4. **Historical Backtests & Ablation Reports (Milestones 2 & 3):**
+4. **Historical Backtests & Ablation Reports (Milestones 2, 3, and 5):**
    ```bash
-   python3 -m src.data_loader
-   python3 -m src.backtest --mode milestone3
+   python3 -m src.data_loader --tiers tour
+   python3 -m src.data_loader --tiers all
+   python3 -m src.backtest --mode milestone5
    ```
-   Saves the out-of-sample comparison and `backtest-audit` scorecard to `reports/milestone3_v2_comparison.md` (pass `--mode milestone2` for the baseline report).
+   Saves the out-of-sample M2 vs. V2 vs. V3 scoreboard, ablation table, and `backtest-audit` scorecard to `reports/milestone5_v3_comparison.md` (pass `--mode milestone3` or `--mode milestone2` for earlier milestone reports).
 
 ## Key Kalshi Rules Modeled Here
 
