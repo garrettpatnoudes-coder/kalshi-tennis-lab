@@ -1,4 +1,4 @@
-"""Leak-free surface-specific tennis Elo model.
+"""Leak-free surface-specific tennis Elo model (V1 baseline + V2 calibrated upgrades).
 
 Key modeling principles:
 - Tracks BOTH an overall Elo rating and separate surface-specific Elo ratings
@@ -16,13 +16,26 @@ Key modeling principles:
 - Skips Elo updates entirely on walkovers (no ball played) and flags
   retirements cleanly (updating at reduced weight because injury interrupted
   play).
+- V2 upgrades (opt-in via ``EloConfig.v2_default()`` + ``LogisticCalibrator``):
+  * Inactivity / layoff decay: players returning after long breaks (>75 days)
+    decay slightly toward the 1500 tour mean and receive a higher comeback
+    K-factor so ratings adapt faster to their post-layoff form.
+  * Point-in-time recent-retirement and short-term fatigue tracking (retired in
+    last 1–2 matches, days since last match, matches/sets played in last 7–14
+    days), computed strictly from prior matches.
+  * Intercept-free L2-regularized logistic/Platt calibration layer fit ONLY on
+    pre-test out-of-fold Elo predictions (guaranteed symmetric:
+    ``P(A beats B) + P(B beats A) == 1.0``).
 - Strictly leak-free: ``predict_match`` is purely read-only and is always
   called strictly BEFORE ``update_match``.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import date
+import math
+import re
 from typing import Iterable
 
 try:
@@ -30,14 +43,24 @@ try:
 except ImportError:  # Allows direct execution from src/
     from data_loader import NormalizedMatch, VALID_SURFACES
 
+DEFAULT_V2_FEATURES: tuple[str, ...] = (
+    "overall_elo_diff",
+    "surface_adj_diff",
+    "bo5_boost",
+    "layoff_diff",
+    "recent_retirement_diff",
+    "matches_14d_diff",
+    "sets_7d_diff",
+)
+
 
 @dataclass(frozen=True)
 class EloConfig:
     """Hyperparameters for the surface-blended tennis Elo model.
 
-    Defaults follow standard tennis analytics conventions (FiveThirtyEight /
-    Tennis Abstract style dynamic K-factor and 50/50 max surface blend) rather
-    than being fitted on out-of-sample test years.
+    Default values reproduce the Milestone 2 baseline exactly. Call
+    ``EloConfig.v2_default()`` to enable Milestone 3 layoff decay & comeback
+    K-factor boosts.
     """
 
     initial_elo: float = 1500.0
@@ -49,11 +72,28 @@ class EloConfig:
     retirement_k_multiplier: float = 0.5
     max_surface_weight: float = 0.50
     surface_weight_prior: float = 20.0
+    # Milestone 3 V2 inactivity / layoff decay controls
+    enable_layoff_decay: bool = False
+    layoff_threshold_days: int = 75
+    layoff_decay_rate: float = 0.20
+    max_layoff_decay: float = 0.30
+    layoff_k_boost: float = 0.25
+
+    @classmethod
+    def v2_default(cls) -> EloConfig:
+        """Return Milestone 3 V2 Elo config (adds layoff decay & comeback K-boost)."""
+        return cls(
+            enable_layoff_decay=True,
+            layoff_threshold_days=75,
+            layoff_decay_rate=0.20,
+            max_layoff_decay=0.30,
+            layoff_k_boost=0.25,
+        )
 
 
 @dataclass
 class PlayerRating:
-    """Point-in-time overall and per-surface Elo state for a single player."""
+    """Point-in-time overall, surface, layoff, fatigue, and retirement state."""
 
     overall_elo: float = 1500.0
     overall_matches: int = 0
@@ -61,6 +101,23 @@ class PlayerRating:
     surface_matches: dict[str, int] = field(
         default_factory=lambda: {surface: 0 for surface in sorted(VALID_SURFACES)}
     )
+    last_match_date: date | None = None
+    recent_retirements: list[bool] = field(default_factory=list)
+    recent_workload: list[tuple[date, int]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class PlayerPreMatchContext:
+    """Strictly pre-match point-in-time layoff, retirement, and fatigue features."""
+
+    days_since_last: int | None
+    layoff_decay_fraction: float
+    retired_last_1: bool
+    retired_last_2: bool
+    matches_last_7d: int
+    sets_last_7d: int
+    matches_last_14d: int
+    sets_last_14d: int
 
 
 @dataclass(frozen=True)
@@ -78,6 +135,8 @@ class MatchPrediction:
     player_b_surface_matches: int
     player_a_surface_weight: float
     player_b_surface_weight: float
+    player_a_context: PlayerPreMatchContext | None = None
+    player_b_context: PlayerPreMatchContext | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +153,50 @@ class EvaluatedMatch:
     winner_surface_matches: int
     loser_surface_matches: int
     elo_updated: bool
+    # Strictly pre-match V2 context (defaulted for Milestone 2 compatibility)
+    raw_elo_prob_winner: float | None = None
+    winner_days_since_last: int | None = None
+    loser_days_since_last: int | None = None
+    winner_retired_last_1: bool = False
+    loser_retired_last_1: bool = False
+    winner_retired_last_2: bool = False
+    loser_retired_last_2: bool = False
+    winner_matches_last_7d: int = 0
+    loser_matches_last_7d: int = 0
+    winner_sets_last_7d: int = 0
+    loser_sets_last_7d: int = 0
+    winner_matches_last_14d: int = 0
+    loser_matches_last_14d: int = 0
+    winner_sets_last_14d: int = 0
+    loser_sets_last_14d: int = 0
+
+
+def parse_match_date(raw_date: str | date | None) -> date | None:
+    """Parse an ISO ``YYYY-MM-DD`` date string (or pass through a ``date``)."""
+    if raw_date is None or raw_date == "":
+        return None
+    if isinstance(raw_date, date):
+        return raw_date
+    return date.fromisoformat(str(raw_date)[:10])
+
+
+def count_sets_played(score: str | None) -> int:
+    """Count completed or in-progress sets in a tennis score string (e.g., ``6-4 3-6 7-5``)."""
+    if not score:
+        return 0
+    return len(re.findall(r"\d+-\d+", score))
+
+
+def sigmoid(z: float) -> float:
+    """Numerically stable logistic sigmoid function."""
+    z_clamped = max(-35.0, min(35.0, z))
+    return 1.0 / (1.0 + math.exp(-z_clamped))
+
+
+def logit(prob: float) -> float:
+    """Numerically stable log-odds transform."""
+    p = max(1e-9, min(1.0 - 1e-9, prob))
+    return math.log(p / (1.0 - p))
 
 
 def elo_expected_score(rating_a: float, rating_b: float, scale: float = 400.0) -> float:
@@ -171,33 +274,114 @@ class SurfaceEloModel:
             surface_matches / (surface_matches + self.config.surface_weight_prior)
         )
 
+    def layoff_decay_fraction(self, days_since_last: int | None) -> float:
+        """Return fraction of rating deviation pulled toward 1500 after a long layoff."""
+        if not self.config.enable_layoff_decay or days_since_last is None:
+            return 0.0
+        if days_since_last <= self.config.layoff_threshold_days:
+            return 0.0
+        excess_years = (days_since_last - self.config.layoff_threshold_days) / 365.0
+        raw_decay = 1.0 - math.exp(-self.config.layoff_decay_rate * excess_years)
+        return min(self.config.max_layoff_decay, max(0.0, raw_decay))
+
+    def _apply_decay(self, rating: float, decay_fraction: float) -> float:
+        if decay_fraction <= 0.0:
+            return rating
+        return rating - decay_fraction * (rating - self.config.initial_elo)
+
+    def get_player_context(
+        self,
+        tour: str,
+        player: str,
+        match_date: str | date | None = None,
+    ) -> PlayerPreMatchContext:
+        """Extract strictly pre-match layoff, recent-retirement, and fatigue context."""
+        state = self._peek_state(tour, player)
+        md = parse_match_date(match_date)
+
+        days_since_last: int | None = None
+        if md is not None and state.last_match_date is not None:
+            days_since_last = max(0, (md - state.last_match_date).days)
+
+        decay_frac = self.layoff_decay_fraction(days_since_last)
+        retired_last_1 = bool(state.recent_retirements and state.recent_retirements[-1])
+        retired_last_2 = any(state.recent_retirements[-2:])
+
+        m7 = s7 = m14 = s14 = 0
+        if md is not None:
+            for prev_d, prev_sets in state.recent_workload:
+                gap = (md - prev_d).days
+                if 0 <= gap <= 14:
+                    m14 += 1
+                    s14 += prev_sets
+                    if gap <= 7:
+                        m7 += 1
+                        s7 += prev_sets
+
+        return PlayerPreMatchContext(
+            days_since_last=days_since_last,
+            layoff_decay_fraction=decay_frac,
+            retired_last_1=retired_last_1,
+            retired_last_2=retired_last_2,
+            matches_last_7d=m7,
+            sets_last_7d=s7,
+            matches_last_14d=m14,
+            sets_last_14d=s14,
+        )
+
     def get_player_snapshot(self, tour: str, player: str) -> PlayerRating:
-        """Return a copy of a player's current overall & surface Elo state."""
+        """Return a copy of a player's current overall, surface, and history state."""
         state = self._peek_state(tour, player)
         return PlayerRating(
             overall_elo=state.overall_elo,
             overall_matches=state.overall_matches,
             surface_elo=dict(state.surface_elo),
             surface_matches=dict(state.surface_matches),
+            last_match_date=state.last_match_date,
+            recent_retirements=list(state.recent_retirements),
+            recent_workload=list(state.recent_workload),
         )
 
-    def effective_rating(self, tour: str, player: str, surface: str) -> tuple[float, float, int]:
+    def _decayed_overall_and_effective(
+        self,
+        tour: str,
+        player: str,
+        surface: str,
+        match_date: str | date | None = None,
+    ) -> tuple[float, float, float, int, PlayerPreMatchContext]:
+        """Compute pure read-only pre-match overall & blended effective Elo with layoff decay."""
+        surf = self._validate_surface(surface)
+        state = self._peek_state(tour, player)
+        ctx = self.get_player_context(tour, player, match_date=match_date)
+
+        ov = self._apply_decay(state.overall_elo, ctx.layoff_decay_fraction)
+        n_surf = state.surface_matches.get(surf, 0)
+        surf_elo_raw = state.surface_elo.get(surf)
+
+        if n_surf == 0 or surf_elo_raw is None:
+            # Never pull a surface debut toward 1500; rely 100% on overall Elo.
+            return ov, ov, 0.0, 0, ctx
+
+        surf_elo = self._apply_decay(surf_elo_raw, ctx.layoff_decay_fraction)
+        w_surf = self.surface_blend_weight(n_surf)
+        blended = (1.0 - w_surf) * ov + w_surf * surf_elo
+        return ov, blended, w_surf, n_surf, ctx
+
+    def effective_rating(
+        self,
+        tour: str,
+        player: str,
+        surface: str,
+        match_date: str | date | None = None,
+    ) -> tuple[float, float, int]:
         """Compute blended effective Elo on ``surface`` without mutating state.
 
         Returns:
             ``(effective_elo, surface_weight, surface_matches)``
         """
-        surf = self._validate_surface(surface)
-        state = self._peek_state(tour, player)
-        n_surf = state.surface_matches.get(surf, 0)
-        surf_elo = state.surface_elo.get(surf)
-
-        if n_surf == 0 or surf_elo is None:
-            # Never pull a surface debut toward 1500; rely 100% on overall Elo.
-            return state.overall_elo, 0.0, 0
-
-        w_surf = self.surface_blend_weight(n_surf)
-        blended = (1.0 - w_surf) * state.overall_elo + w_surf * surf_elo
+        _, blended, w_surf, n_surf, _ = self._decayed_overall_and_effective(
+            tour=tour, player=player, surface=surface, match_date=match_date
+        )
         return blended, w_surf, n_surf
 
     def k_factor(
@@ -205,13 +389,20 @@ class SurfaceEloModel:
         matches_played: int,
         best_of: int = 3,
         is_retirement: bool = False,
+        days_since_last: int | None = None,
     ) -> float:
-        """Compute dynamic Elo K-factor decaying smoothly with match experience."""
+        """Compute dynamic Elo K-factor decaying with experience and boosting on layoff return."""
         k = self.config.k_base / ((matches_played + self.config.k_offset) ** self.config.k_exponent)
         if best_of == 5:
             k *= self.config.bo5_k_multiplier
         if is_retirement:
             k *= self.config.retirement_k_multiplier
+        if (
+            self.config.enable_layoff_decay
+            and days_since_last is not None
+            and days_since_last > self.config.layoff_threshold_days
+        ):
+            k *= 1.0 + self.config.layoff_k_boost
         return k
 
     def predict_match(
@@ -221,14 +412,16 @@ class SurfaceEloModel:
         player_b: str,
         surface: str,
         best_of: int = 3,
+        match_date: str | date | None = None,
     ) -> MatchPrediction:
         """Predict match win probabilities using strictly prior ratings (read-only)."""
         surf = self._validate_surface(surface)
-        state_a = self._peek_state(tour, player_a)
-        state_b = self._peek_state(tour, player_b)
-
-        eff_a, w_a, n_a = self.effective_rating(tour, player_a, surf)
-        eff_b, w_b, n_b = self.effective_rating(tour, player_b, surf)
+        ov_a, eff_a, w_a, n_a, ctx_a = self._decayed_overall_and_effective(
+            tour, player_a, surf, match_date=match_date
+        )
+        ov_b, eff_b, w_b, n_b, ctx_b = self._decayed_overall_and_effective(
+            tour, player_b, surf, match_date=match_date
+        )
 
         prob_a_bo3 = elo_expected_score(eff_a, eff_b, scale=self.config.scale)
         prob_a = bo3_to_bo5_probability(prob_a_bo3) if best_of == 5 else prob_a_bo3
@@ -237,14 +430,16 @@ class SurfaceEloModel:
             prob_a=prob_a,
             prob_b=1.0 - prob_a,
             prob_a_bo3=prob_a_bo3,
-            player_a_overall_elo=state_a.overall_elo,
-            player_b_overall_elo=state_b.overall_elo,
+            player_a_overall_elo=ov_a,
+            player_b_overall_elo=ov_b,
             player_a_effective_elo=eff_a,
             player_b_effective_elo=eff_b,
             player_a_surface_matches=n_a,
             player_b_surface_matches=n_b,
             player_a_surface_weight=w_a,
             player_b_surface_weight=w_b,
+            player_a_context=ctx_a,
+            player_b_context=ctx_b,
         )
 
     def update_match(
@@ -256,8 +451,10 @@ class SurfaceEloModel:
         best_of: int = 3,
         is_retirement: bool = False,
         is_walkover: bool = False,
+        match_date: str | date | None = None,
+        score: str = "",
     ) -> bool:
-        """Update overall and surface Elo after a match completes.
+        """Update overall, surface, layoff, fatigue, and retirement state after a match.
 
         Walkovers (``is_walkover=True``) do NOT modify any ratings or match
         counts and return ``False``.
@@ -266,8 +463,26 @@ class SurfaceEloModel:
         if is_walkover:
             return False
 
+        md = parse_match_date(match_date)
+        w_ctx = self.get_player_context(tour, winner, match_date=md)
+        l_ctx = self.get_player_context(tour, loser, match_date=md)
+
         w_state = self._get_or_create_state(tour, winner)
         l_state = self._get_or_create_state(tour, loser)
+
+        # Apply any pre-match layoff decay cleanly before computing updates
+        if w_ctx.layoff_decay_fraction > 0.0:
+            w_state.overall_elo = self._apply_decay(w_state.overall_elo, w_ctx.layoff_decay_fraction)
+            for s_key in list(w_state.surface_elo):
+                w_state.surface_elo[s_key] = self._apply_decay(
+                    w_state.surface_elo[s_key], w_ctx.layoff_decay_fraction
+                )
+        if l_ctx.layoff_decay_fraction > 0.0:
+            l_state.overall_elo = self._apply_decay(l_state.overall_elo, l_ctx.layoff_decay_fraction)
+            for s_key in list(l_state.surface_elo):
+                l_state.surface_elo[s_key] = self._apply_decay(
+                    l_state.surface_elo[s_key], l_ctx.layoff_decay_fraction
+                )
 
         # Anchor a player's first match on a surface to their pre-match overall Elo
         # (never to 1500) so an established top player isn't penalized on debut.
@@ -283,13 +498,33 @@ class SurfaceEloModel:
         exp_surf_bo3 = elo_expected_score(w_surf_pre, l_surf_pre, scale=self.config.scale)
         exp_surf = bo3_to_bo5_probability(exp_surf_bo3) if best_of == 5 else exp_surf_bo3
 
-        k_w_overall = self.k_factor(w_state.overall_matches, best_of=best_of, is_retirement=is_retirement)
-        k_l_overall = self.k_factor(l_state.overall_matches, best_of=best_of, is_retirement=is_retirement)
+        k_w_overall = self.k_factor(
+            w_state.overall_matches,
+            best_of=best_of,
+            is_retirement=is_retirement,
+            days_since_last=w_ctx.days_since_last,
+        )
+        k_l_overall = self.k_factor(
+            l_state.overall_matches,
+            best_of=best_of,
+            is_retirement=is_retirement,
+            days_since_last=l_ctx.days_since_last,
+        )
 
         w_surf_n = w_state.surface_matches.get(surf, 0)
         l_surf_n = l_state.surface_matches.get(surf, 0)
-        k_w_surf = self.k_factor(w_surf_n, best_of=best_of, is_retirement=is_retirement)
-        k_l_surf = self.k_factor(l_surf_n, best_of=best_of, is_retirement=is_retirement)
+        k_w_surf = self.k_factor(
+            w_surf_n,
+            best_of=best_of,
+            is_retirement=is_retirement,
+            days_since_last=w_ctx.days_since_last,
+        )
+        k_l_surf = self.k_factor(
+            l_surf_n,
+            best_of=best_of,
+            is_retirement=is_retirement,
+            days_since_last=l_ctx.days_since_last,
+        )
 
         # Apply updates symmetrically for winner (score=1) and loser (score=0)
         w_state.overall_elo += k_w_overall * (1.0 - exp_overall)
@@ -301,6 +536,20 @@ class SurfaceEloModel:
         l_state.surface_elo[surf] = l_surf_pre + k_l_surf * (0.0 - (1.0 - exp_surf))
         w_state.surface_matches[surf] = w_surf_n + 1
         l_state.surface_matches[surf] = l_surf_n + 1
+
+        # Update point-in-time retirement & short-term workload history AFTER the match
+        sets_played = count_sets_played(score)
+        w_state.recent_retirements = (w_state.recent_retirements + [False])[-2:]
+        l_state.recent_retirements = (l_state.recent_retirements + [bool(is_retirement)])[-2:]
+
+        if md is not None:
+            for st in (w_state, l_state):
+                st.last_match_date = max(md, st.last_match_date) if st.last_match_date else md
+                if sets_played > 0:
+                    st.recent_workload.append((md, sets_played))
+                    st.recent_workload = [
+                        (d0, s0) for d0, s0 in st.recent_workload if (md - d0).days <= 30
+                    ]
 
         return True
 
@@ -318,6 +567,7 @@ class SurfaceEloModel:
                 player_b=match.loser,
                 surface=match.surface,
                 best_of=match.best_of,
+                match_date=match.match_date,
             )
             # 2. Update ratings (skipped automatically if match.is_walkover is True)
             updated = self.update_match(
@@ -328,7 +578,11 @@ class SurfaceEloModel:
                 best_of=match.best_of,
                 is_retirement=match.is_retirement,
                 is_walkover=match.is_walkover,
+                match_date=match.match_date,
+                score=match.score,
             )
+            w_ctx = pred.player_a_context
+            l_ctx = pred.player_b_context
             evaluated.append(
                 EvaluatedMatch(
                     match=match,
@@ -341,6 +595,169 @@ class SurfaceEloModel:
                     winner_surface_matches=pred.player_a_surface_matches,
                     loser_surface_matches=pred.player_b_surface_matches,
                     elo_updated=updated,
+                    raw_elo_prob_winner=pred.prob_a,
+                    winner_days_since_last=w_ctx.days_since_last if w_ctx else None,
+                    loser_days_since_last=l_ctx.days_since_last if l_ctx else None,
+                    winner_retired_last_1=w_ctx.retired_last_1 if w_ctx else False,
+                    loser_retired_last_1=l_ctx.retired_last_1 if l_ctx else False,
+                    winner_retired_last_2=w_ctx.retired_last_2 if w_ctx else False,
+                    loser_retired_last_2=l_ctx.retired_last_2 if l_ctx else False,
+                    winner_matches_last_7d=w_ctx.matches_last_7d if w_ctx else 0,
+                    loser_matches_last_7d=l_ctx.matches_last_7d if l_ctx else 0,
+                    winner_sets_last_7d=w_ctx.sets_last_7d if w_ctx else 0,
+                    loser_sets_last_7d=l_ctx.sets_last_7d if l_ctx else 0,
+                    winner_matches_last_14d=w_ctx.matches_last_14d if w_ctx else 0,
+                    loser_matches_last_14d=l_ctx.matches_last_14d if l_ctx else 0,
+                    winner_sets_last_14d=w_ctx.sets_last_14d if w_ctx else 0,
+                    loser_sets_last_14d=l_ctx.sets_last_14d if l_ctx else 0,
                 )
             )
         return evaluated
+
+
+def _layoff_excess_score(days_since_last: int | None, threshold_days: int = 75) -> float:
+    """Smooth non-negative inactivity score (0 during normal play, positive after long layoffs)."""
+    if days_since_last is None or days_since_last <= threshold_days:
+        return 0.0
+    return math.log1p((days_since_last - threshold_days) / 30.0)
+
+
+def extract_calibration_features(
+    ev: EvaluatedMatch,
+    layoff_threshold_days: int = 75,
+) -> dict[str, float]:
+    """Build strictly antisymmetric pre-match feature differences (winner minus loser).
+
+    Every feature has the form ``f(winner) - f(loser)``, so swapping the two
+    players negates every value and preserves exact 50/50 symmetry with zero
+    intercept bias.
+    """
+    raw_p = ev.raw_elo_prob_winner if ev.raw_elo_prob_winner is not None else ev.prob_winner
+    overall_diff = (ev.winner_overall_elo - ev.loser_overall_elo) / 400.0
+    surface_adj_w = ev.winner_effective_elo - ev.winner_overall_elo
+    surface_adj_l = ev.loser_effective_elo - ev.loser_overall_elo
+    surface_adj_diff = (surface_adj_w - surface_adj_l) / 400.0
+    bo5_boost = logit(raw_p) - logit(ev.prob_winner_bo3)
+
+    layoff_w = _layoff_excess_score(ev.winner_days_since_last, threshold_days=layoff_threshold_days)
+    layoff_l = _layoff_excess_score(ev.loser_days_since_last, threshold_days=layoff_threshold_days)
+
+    return {
+        "elo_logit_diff": logit(raw_p),
+        "overall_elo_diff": overall_diff,
+        "surface_adj_diff": surface_adj_diff,
+        "bo5_boost": bo5_boost,
+        "layoff_diff": layoff_w - layoff_l,
+        "recent_retirement_diff": float(ev.winner_retired_last_2) - float(ev.loser_retired_last_2),
+        "matches_14d_diff": (ev.winner_matches_last_14d - ev.loser_matches_last_14d) / 5.0,
+        "sets_7d_diff": (ev.winner_sets_last_7d - ev.loser_sets_last_7d) / 10.0,
+    }
+
+
+def _solve_linear_system(matrix: list[list[float]], rhs: list[float]) -> list[float]:
+    """Solve ``matrix * x = rhs`` via Gaussian elimination with partial pivoting."""
+    n = len(rhs)
+    aug = [matrix[i][:] + [rhs[i]] for i in range(n)]
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(aug[r][col]))
+        aug[col], aug[pivot] = aug[pivot], aug[col]
+        diag = aug[col][col]
+        if abs(diag) < 1e-12:
+            continue
+        for row in range(n):
+            if row != col:
+                factor = aug[row][col] / diag
+                for k in range(col, n + 1):
+                    aug[row][k] -= factor * aug[col][k]
+    return [aug[i][n] / aug[i][i] if abs(aug[i][i]) > 1e-12 else 0.0 for i in range(n)]
+
+
+class LogisticCalibrator:
+    """Intercept-free L2-regularized Platt / logistic probability calibrator.
+
+    Because every input feature is an antisymmetric difference ``f(A) - f(B)``
+    and there is no intercept, the fitted probability satisfies:
+        ``P(A beats B) + P(B beats A) == 1.0``
+    and the logistic loss is mathematically invariant to player ordering.
+
+    Fit strictly on pre-test out-of-fold Elo predictions (e.g., 2019–2022) and
+    apply untouched to strictly later seasons (e.g., 2023–2026).
+    """
+
+    def __init__(
+        self,
+        feature_names: tuple[str, ...] = DEFAULT_V2_FEATURES,
+        l2_reg: float = 5.0,
+        layoff_threshold_days: int = 75,
+    ) -> None:
+        if not feature_names:
+            raise ValueError("feature_names must contain at least one feature.")
+        self.feature_names = tuple(feature_names)
+        self.l2_reg = l2_reg
+        self.layoff_threshold_days = layoff_threshold_days
+        self.weights: dict[str, float] = {name: 0.0 for name in self.feature_names}
+        self.fitted: bool = False
+
+    def _feature_vector(self, ev: EvaluatedMatch) -> list[float]:
+        feats = extract_calibration_features(ev, layoff_threshold_days=self.layoff_threshold_days)
+        return [feats[name] for name in self.feature_names]
+
+    def fit(self, train_matches: Iterable[EvaluatedMatch], max_iter: int = 30) -> LogisticCalibrator:
+        """Fit logistic weights via deterministic Newton-Raphson (IRLS) on training matches."""
+        rows = [ev for ev in train_matches if not ev.match.is_walkover]
+        if not rows:
+            raise ValueError("Cannot fit LogisticCalibrator on an empty training set.")
+
+        x_mat = [self._feature_vector(ev) for ev in rows]
+        d = len(self.feature_names)
+        w = [0.0] * d
+
+        # Every row is oriented as (winner - loser) with label y = 1.0.
+        # Because there is no intercept and features are antisymmetric, the
+        # gradient & Hessian are identical to any 50/50 orientation.
+        for _ in range(max_iter):
+            grad = [self.l2_reg * wi for wi in w]
+            hess = [[self.l2_reg if i == j else 0.0 for j in range(d)] for i in range(d)]
+
+            for xi in x_mat:
+                z = sum(wj * xij for wj, xij in zip(w, xi))
+                p = sigmoid(z)
+                err = p - 1.0
+                weight_p = p * (1.0 - p)
+                for j in range(d):
+                    xj = xi[j]
+                    grad[j] += err * xj
+                    for k in range(d):
+                        hess[j][k] += weight_p * xj * xi[k]
+
+            step = _solve_linear_system(hess, grad)
+            w = [wi - si for wi, si in zip(w, step)]
+            if max(abs(si) for si in step) < 1e-10:
+                break
+
+        self.weights = {name: val for name, val in zip(self.feature_names, w)}
+        self.fitted = True
+        return self
+
+    def predict_prob_winner(self, ev: EvaluatedMatch) -> float:
+        """Predict calibrated win probability for ``ev.match.winner``."""
+        if not self.fitted:
+            raise RuntimeError("LogisticCalibrator must be fit() before predicting.")
+        vec = self._feature_vector(ev)
+        z = sum(self.weights[name] * val for name, val in zip(self.feature_names, vec))
+        return sigmoid(z)
+
+    def transform(self, evaluated_matches: Iterable[EvaluatedMatch]) -> list[EvaluatedMatch]:
+        """Return copies of ``evaluated_matches`` with calibrated ``prob_winner`` values."""
+        if not self.fitted:
+            raise RuntimeError("LogisticCalibrator must be fit() before transform().")
+        return [
+            replace(
+                ev,
+                prob_winner=self.predict_prob_winner(ev),
+                raw_elo_prob_winner=(
+                    ev.raw_elo_prob_winner if ev.raw_elo_prob_winner is not None else ev.prob_winner
+                ),
+            )
+            for ev in evaluated_matches
+        ]

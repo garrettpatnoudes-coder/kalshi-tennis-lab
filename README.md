@@ -50,12 +50,12 @@ kalshi-tennis-lab/
    ```
    Optional flags: `--limit 25`, `--series KXATPMATCH KXWTAMATCH`, `--include-doubles`.
 
-4. **Build historical ATP/WTA dataset & run the chronological Elo backtest (Milestone 2):**
+4. **Build historical ATP/WTA dataset & run the chronological Elo backtests (Milestones 2 & 3):**
    ```bash
    python3 -m src.data_loader
-   python3 -m src.backtest
+   python3 -m src.backtest --mode milestone3
    ```
-   This writes a full out-of-sample comparison against Pinnacle closing odds and a `backtest-audit` scorecard to `reports/milestone2_backtest.md`.
+   This fits V2 Platt/logistic calibration strictly on 2019–2022, evaluates untouched out-of-sample on 2023–2026 against Pinnacle closing odds, runs the component ablation & anti-trap filter study, and saves the full comparison and `backtest-audit` scorecard to `reports/milestone3_v2_comparison.md` (pass `--mode milestone2` to regenerate the baseline report).
 
 ## Key Kalshi Rules Modeled Here
 
