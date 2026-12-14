@@ -18,16 +18,20 @@ kalshi-tennis-lab/
 │   ├── fees.py                      # Kalshi taker/maker fee, break-even, and EV math
 │   ├── kalshi_client.py             # Read-only public Kalshi tennis market scanner
 │   ├── data_loader.py               # Historical ATP/WTA match & Pinnacle odds loader
-│   ├── elo_model.py                 # Leak-free overall + surface-specific Elo engine
-│   └── backtest.py                  # Chronological walk-forward backtester & audit report
+│   ├── elo_model.py                 # Leak-free overall + surface-specific Elo engine (V1/V2)
+│   ├── backtest.py                  # Chronological walk-forward backtester & audit report
+│   ├── player_matcher.py            # High-precision Kalshi-to-Elo player name matcher
+│   └── paper_trader.py              # Live SQLite snapshot logger, paper ledger & settlement grader
 ├── tests/
 │   ├── test_fees.py                 # Unit tests for Kalshi fee and EV math
-│   └── test_elo.py                  # Unit + anti-leakage tests for Elo & backtester
+│   ├── test_elo.py                  # Unit + anti-leakage tests for Elo V1/V2 & backtester
+│   ├── test_player_matcher.py       # Unit tests for name matching & manual aliases
+│   └── test_paper_trader.py         # Offline SQLite scan, anti-trap, scout & settlement tests
 ├── data/
 │   ├── raw/                         # Cached raw snapshots & historical downloads (gitignored)
-│   └── processed/                   # Normalized chronological match dataset (gitignored)
-├── ledger/                          # Paper-trading ledger logs (future milestones)
-├── reports/                         # Backtest, scouting & settlement reports
+│   └── processed/                   # Normalized dataset (gitignored) + tracked player_aliases.json
+├── ledger/                          # Local SQLite ledger ledger/paper_trades.db (gitignored)
+├── reports/                         # Backtest reports & live_scoreboard.md
 ├── pytest.ini                       # Pytest configuration so `pytest` finds `src/`
 └── requirements.txt
 ```
@@ -44,18 +48,25 @@ kalshi-tennis-lab/
    pytest
    ```
 
-3. **Scan live open Kalshi tennis markets (read-only, no API key needed):**
+3. **Daily Paper-Trading Workflow (Milestone 4 — Strictly Paper Only):**
    ```bash
-   python3 -m src.kalshi_client --save
-   ```
-   Optional flags: `--limit 25`, `--series KXATPMATCH KXWTAMATCH`, `--include-doubles`.
+   # Step A: Scan live Kalshi markets, log snapshots to SQLite, and flag V2 candidates
+   python3 -m src.paper_trader --scan
 
-4. **Build historical ATP/WTA dataset & run the chronological Elo backtests (Milestones 2 & 3):**
+   # Step B: Inspect pending candidates & record Context Scout verdicts
+   python3 -m src.paper_trader --list-pending
+   python3 -m src.paper_trader --update-scout --trade-id 1 --status confirm --adjusted-prob 0.62 --notes "Clean pre-match check"
+
+   # Step C: Settle finished markets & update reports/live_scoreboard.md
+   python3 -m src.paper_trader --settle
+   ```
+
+4. **Historical Backtests & Ablation Reports (Milestones 2 & 3):**
    ```bash
    python3 -m src.data_loader
    python3 -m src.backtest --mode milestone3
    ```
-   This fits V2 Platt/logistic calibration strictly on 2019–2022, evaluates untouched out-of-sample on 2023–2026 against Pinnacle closing odds, runs the component ablation & anti-trap filter study, and saves the full comparison and `backtest-audit` scorecard to `reports/milestone3_v2_comparison.md` (pass `--mode milestone2` to regenerate the baseline report).
+   Saves the out-of-sample comparison and `backtest-audit` scorecard to `reports/milestone3_v2_comparison.md` (pass `--mode milestone2` for the baseline report).
 
 ## Key Kalshi Rules Modeled Here
 
