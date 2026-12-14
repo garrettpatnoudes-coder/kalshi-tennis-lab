@@ -1,7 +1,8 @@
-"""Unit and anti-leakage tests for Elo, data normalization, and backtest math."""
+"""Unit and anti-leakage tests for Elo V1/V2, calibration, data normalization, and backtest math."""
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 import math
 
 import pytest
@@ -19,10 +20,13 @@ from src.data_loader import (
     normalize_surface,
 )
 from src.elo_model import (
+    DEFAULT_V2_FEATURES,
     EloConfig,
     EvaluatedMatch,
+    LogisticCalibrator,
     SurfaceEloModel,
     bo3_to_bo5_probability,
+    count_sets_played,
     elo_expected_score,
 )
 from src.fees import taker_fee
@@ -41,7 +45,9 @@ def _make_match(
     is_retirement: bool = False,
     is_walkover: bool = False,
     market_winner_prob: float | None = None,
+    score: str | None = None,
 ) -> NormalizedMatch:
+    default_score = "W/O" if is_walkover else ("6-4 2-1 RET" if is_retirement else "6-4 6-3")
     return NormalizedMatch(
         match_id=f"m_{idx}",
         tour=tour,
@@ -56,7 +62,7 @@ def _make_match(
         best_of=best_of,
         winner=winner,
         loser=loser,
-        score="W/O" if is_walkover else ("6-4 2-1 RET" if is_retirement else "6-4 6-3"),
+        score=score if score is not None else default_score,
         is_retirement=is_retirement,
         is_walkover=is_walkover,
         winner_odds=None,
@@ -72,7 +78,6 @@ class TestSurfaceEloModel:
     def test_surface_debut_never_pulls_strong_player_toward_1500(self) -> None:
         """A 1900 overall player with 0 Grass matches must predict at 1900, never 1500 or 1700."""
         model = SurfaceEloModel()
-        # Give Player A strong Hard history so overall Elo climbs well above 1500
         for i in range(25):
             model.update_match("ATP", winner="Player A", loser=f"Opp {i}", surface="Hard")
 
@@ -81,18 +86,15 @@ class TestSurfaceEloModel:
         assert snap_a.surface_matches["Grass"] == 0
         assert "Grass" not in snap_a.surface_elo
 
-        # Pre-match Grass debut effective Elo must equal overall Elo exactly
         eff_grass, weight_grass, grass_n = model.effective_rating("ATP", "Player A", "Grass")
         assert eff_grass == snap_a.overall_elo
         assert weight_grass == 0.0
         assert grass_n == 0
 
-        # Prediction on Grass debut must match overall-Elo win probability against a 1500 player
         pred = model.predict_match("ATP", "Player A", "Newcomer", surface="Grass", best_of=3)
         expected = elo_expected_score(snap_a.overall_elo, 1500.0)
         assert pred.prob_a == pytest.approx(expected, abs=1e-12)
 
-        # After winning their Grass debut, Grass Elo initializes from pre-match overall Elo (not 1500)
         pre_overall = snap_a.overall_elo
         model.update_match("ATP", winner="Player A", loser="Newcomer", surface="Grass")
         post = model.get_player_snapshot("ATP", "Player A")
@@ -106,7 +108,6 @@ class TestSurfaceEloModel:
         assert model.surface_blend_weight(60) == pytest.approx(0.375, abs=1e-12)
         assert model.surface_blend_weight(10_000) < 0.50
 
-        # Build an asymmetric specialist: wins on Clay, loses on Hard
         for i in range(20):
             model.update_match("ATP", winner="Clay King", loser=f"ClayOpp {i}", surface="Clay")
         for i in range(20):
@@ -127,7 +128,6 @@ class TestSurfaceEloModel:
         assert p5_dog < 0.35
         assert p5_fav + p5_dog == pytest.approx(1.0, abs=1e-12)
 
-        # Verify on model.predict_match
         model = SurfaceEloModel()
         for i in range(10):
             model.update_match("ATP", winner="Favorite", loser=f"Opp {i}", surface="Hard")
@@ -138,12 +138,17 @@ class TestSurfaceEloModel:
 
     def test_walkover_does_not_update_elo_or_match_counts(self) -> None:
         model = SurfaceEloModel()
-        model.update_match("ATP", winner="Alpha", loser="Beta", surface="Hard")
+        model.update_match("ATP", winner="Alpha", loser="Beta", surface="Hard", match_date="2024-01-10")
         before_a = model.get_player_snapshot("ATP", "Alpha")
         before_b = model.get_player_snapshot("ATP", "Beta")
 
         updated = model.update_match(
-            "ATP", winner="Beta", loser="Alpha", surface="Hard", is_walkover=True
+            "ATP",
+            winner="Beta",
+            loser="Alpha",
+            surface="Hard",
+            is_walkover=True,
+            match_date="2024-01-12",
         )
         assert updated is False
         assert model.get_player_snapshot("ATP", "Alpha") == before_a
@@ -161,10 +166,133 @@ class TestSurfaceEloModel:
         assert gain_ret == pytest.approx(0.5 * gain_full, abs=1e-12)
 
     def test_predict_match_is_pure_read_only(self) -> None:
-        model = SurfaceEloModel()
-        _ = model.predict_match("ATP", "Unseen One", "Unseen Two", surface="Grass")
+        model = SurfaceEloModel(EloConfig.v2_default())
+        _ = model.predict_match(
+            "ATP", "Unseen One", "Unseen Two", surface="Grass", match_date="2024-07-01"
+        )
         assert model.get_player_snapshot("ATP", "Unseen One").overall_matches == 0
         assert len(model._ratings) == 0
+
+
+class TestV2LayoffFatigueAndCalibration:
+    """Milestone 3 V2 layoff decay, return K-boost, fatigue/retirement tracking, and calibration."""
+
+    def test_layoff_decay_only_triggers_beyond_threshold_and_boosts_return_k(self) -> None:
+        cfg = EloConfig.v2_default()  # threshold=75d, decay_rate=0.20, layoff_k_boost=0.25
+        model = SurfaceEloModel(cfg)
+        for i in range(15):
+            model.update_match(
+                "ATP",
+                winner="Veteran",
+                loser=f"Opp {i}",
+                surface="Hard",
+                match_date="2024-01-10",
+                score="6-3 6-4",
+            )
+
+        raw_elo = model.get_player_snapshot("ATP", "Veteran").overall_elo
+        assert raw_elo > 1750.0
+
+        # Normal 45-day off-season break (<= 75 days): zero decay
+        eff_45, _, _ = model.effective_rating("ATP", "Veteran", "Hard", match_date="2024-02-24")
+        assert eff_45 == pytest.approx(raw_elo, abs=1e-12)
+
+        # Long 260-day injury layoff (> 75 days): rating pulls slightly toward 1500
+        eff_260, _, _ = model.effective_rating("ATP", "Veteran", "Hard", match_date="2024-09-26")
+        assert 1500.0 < eff_260 < raw_elo
+
+        # Pure read-only check: predicting after layoff did not mutate stored state
+        assert model.get_player_snapshot("ATP", "Veteran").overall_elo == raw_elo
+
+        # Return K-factor boosts by exactly (1 + layoff_k_boost) after >75 days
+        k_normal = model.k_factor(15, days_since_last=20)
+        k_return = model.k_factor(15, days_since_last=200)
+        assert k_return == pytest.approx(k_normal * (1.0 + cfg.layoff_k_boost), abs=1e-12)
+
+    def test_recent_retirement_and_short_term_fatigue_tracking(self) -> None:
+        assert count_sets_played("6-4 3-6 7-6(4)") == 3
+        assert count_sets_played("6-4 2-1 RET") == 2
+        assert count_sets_played("W/O") == 0
+
+        model = SurfaceEloModel(EloConfig.v2_default())
+        # Match 1 (day 0): Beta retires in 2 sets against Alpha
+        model.update_match(
+            "WTA",
+            winner="Alpha",
+            loser="Beta",
+            surface="Clay",
+            is_retirement=True,
+            match_date="2024-05-01",
+            score="6-4 2-1 RET",
+        )
+        # Match 2 (day 4): Alpha plays a 3-set marathon
+        model.update_match(
+            "WTA",
+            winner="Alpha",
+            loser="Gamma",
+            surface="Clay",
+            match_date="2024-05-05",
+            score="7-6(2) 4-6 6-4",
+        )
+
+        # On May 6: Alpha played 2 matches (5 sets) in last 7d & never retired;
+        # Beta retired in last 1 match (and last 2), played 1 match (2 sets) in last 7d
+        ctx_alpha = model.get_player_context("WTA", "Alpha", match_date="2024-05-06")
+        ctx_beta = model.get_player_context("WTA", "Beta", match_date="2024-05-06")
+
+        assert ctx_alpha.retired_last_1 is False
+        assert ctx_alpha.retired_last_2 is False
+        assert ctx_alpha.matches_last_7d == 2
+        assert ctx_alpha.sets_last_7d == 5
+        assert ctx_alpha.days_since_last == 1
+
+        assert ctx_beta.retired_last_1 is True
+        assert ctx_beta.retired_last_2 is True
+        assert ctx_beta.matches_last_7d == 1
+        assert ctx_beta.sets_last_7d == 2
+        assert ctx_beta.days_since_last == 5
+
+        # On May 10 (9 days after Beta's match): outside 7d window, still inside 14d window
+        ctx_beta_d9 = model.get_player_context("WTA", "Beta", match_date="2024-05-10")
+        assert ctx_beta_d9.matches_last_7d == 0
+        assert ctx_beta_d9.matches_last_14d == 1
+        assert ctx_beta_d9.sets_last_14d == 2
+
+    def test_logistic_calibrator_fixes_overconfidence_and_preserves_symmetry(self) -> None:
+        # Build synthetic overconfident predictions: raw Elo says 0.85, actual win rate ~0.68
+        matches: list[EvaluatedMatch] = []
+        for i in range(200):
+            # 136 times the +300 Elo favorite wins; 64 times the -300 Elo underdog wins
+            fav_won = i < 136
+            w_elo = 1800.0 if fav_won else 1500.0
+            l_elo = 1500.0 if fav_won else 1800.0
+            p_raw = elo_expected_score(w_elo, l_elo)
+            m = _make_match(i + 1, "2021-05-01", "Fav" if fav_won else "Dog", "Dog" if fav_won else "Fav")
+            matches.append(
+                EvaluatedMatch(
+                    match=m,
+                    prob_winner=p_raw,
+                    prob_winner_bo3=p_raw,
+                    winner_overall_elo=w_elo,
+                    loser_overall_elo=l_elo,
+                    winner_effective_elo=w_elo,
+                    loser_effective_elo=l_elo,
+                    winner_surface_matches=20,
+                    loser_surface_matches=20,
+                    elo_updated=True,
+                    raw_elo_prob_winner=p_raw,
+                )
+            )
+
+        cal = LogisticCalibrator(feature_names=("elo_logit_diff",), l2_reg=0.1).fit(matches)
+        # Raw Elo was overconfident (~84.9% vs 68% actual), so Platt slope must be < 1.0
+        assert 0.3 < cal.weights["elo_logit_diff"] < 0.7
+
+        p_fav_cal = cal.predict_prob_winner(matches[0])
+        p_dog_cal = cal.predict_prob_winner(matches[-1])
+        assert p_fav_cal == pytest.approx(0.68, abs=0.02)
+        # Exact antisymmetry: P(A beats B) + P(B beats A) == 1.0
+        assert p_fav_cal + p_dog_cal == pytest.approx(1.0, abs=1e-12)
 
 
 class TestAntiLeakage:
@@ -176,7 +304,6 @@ class TestAntiLeakage:
         players = ["Alcaraz", "Sinner", "Djokovic", "Zverev", "Medvedev", "Fritz"]
         surfaces = ["Hard", "Clay", "Grass"]
 
-        # Build 20 strictly chronological matches across all 3 surfaces
         original_matches: list[NormalizedMatch] = []
         for i in range(20):
             w = players[i % len(players)]
@@ -196,7 +323,6 @@ class TestAntiLeakage:
                 )
             )
 
-        # Mutate the FUTURE half (matches 11..20): flip every winner & loser, change surfaces/Bo5!
         mutated_future: list[NormalizedMatch] = list(original_matches[:10])
         for m in original_matches[10:]:
             mutated_future.append(
@@ -212,8 +338,8 @@ class TestAntiLeakage:
                     match_num=m.match_num,
                     surface="Grass" if m.surface != "Grass" else "Clay",
                     best_of=5 if m.best_of == 3 else 3,
-                    winner=m.loser,  # Flipped outcome!
-                    loser=m.winner,  # Flipped outcome!
+                    winner=m.loser,
+                    loser=m.winner,
                     score="6-0 6-0",
                     is_retirement=False,
                     is_walkover=False,
@@ -223,7 +349,6 @@ class TestAntiLeakage:
         eval_orig = SurfaceEloModel().evaluate_chronologically(original_matches)
         eval_mut = SurfaceEloModel().evaluate_chronologically(mutated_future)
 
-        # Matches 1..10 (indices 0..9) MUST be bit-for-bit identical (exact `==`, zero drift)
         for idx in range(10):
             assert eval_orig[idx].prob_winner == eval_mut[idx].prob_winner
             assert eval_orig[idx].prob_winner_bo3 == eval_mut[idx].prob_winner_bo3
@@ -232,23 +357,92 @@ class TestAntiLeakage:
             assert eval_orig[idx].winner_effective_elo == eval_mut[idx].winner_effective_elo
             assert eval_orig[idx].loser_effective_elo == eval_mut[idx].loser_effective_elo
 
-        # Meanwhile, later predictions (index 15+) MUST differ because prior matches 11..15 flipped
         later_diffs = [
             idx for idx in range(11, 20) if eval_orig[idx].winner_overall_elo != eval_mut[idx].winner_overall_elo
         ]
         assert len(later_diffs) > 0
 
+    def test_v2_layoff_and_calibration_pipeline_is_bit_for_bit_leak_free(self) -> None:
+        """Mutating future test matches changes neither train calibration weights nor earlier V2 predictions."""
+        players = ["P1", "P2", "P3", "P4", "P5", "P6"]
+        surfaces = ["Hard", "Clay", "Grass"]
+        base_date = date(2021, 1, 1)
+
+        # 30 pre-test training matches (2021-2022) + 20 test matches (2023)
+        orig: list[NormalizedMatch] = []
+        for i in range(50):
+            # Include a 100-day layoff jump around match 35 to exercise layoff decay
+            day_offset = i * 20 if i < 35 else i * 20 + 100
+            d_str = (base_date + timedelta(days=day_offset)).isoformat()
+            w = players[i % len(players)]
+            l = players[(i + 1 + (i // 4)) % len(players)]
+            if w == l:
+                l = players[(i + 2) % len(players)]
+            orig.append(
+                _make_match(
+                    idx=i + 1,
+                    date_str=d_str,
+                    winner=w,
+                    loser=l,
+                    surface=surfaces[i % 3],
+                    best_of=5 if i % 7 == 0 else 3,
+                    is_retirement=(i in (12, 33)),
+                    is_walkover=(i == 42),
+                )
+            )
+
+        # Flip the last 10 test matches (indices 40..49) completely!
+        mutated = list(orig[:40])
+        for m in orig[40:]:
+            mutated.append(
+                NormalizedMatch(
+                    match_id=m.match_id,
+                    tour=m.tour,
+                    tourney_date=m.tourney_date,
+                    match_date=m.match_date,
+                    tourney_id=m.tourney_id,
+                    tourney_name=m.tourney_name,
+                    round=m.round,
+                    round_order=m.round_order,
+                    match_num=m.match_num,
+                    surface="Clay" if m.surface != "Clay" else "Hard",
+                    best_of=5 if m.best_of == 3 else 3,
+                    winner=m.loser,
+                    loser=m.winner,
+                    score="6-1 6-1",
+                    is_retirement=True,
+                    is_walkover=False,
+                )
+            )
+
+        def run_v2(seq: list[NormalizedMatch]) -> tuple[dict[str, float], list[EvaluatedMatch]]:
+            raw = SurfaceEloModel(EloConfig.v2_default()).evaluate_chronologically(seq)
+            cal = LogisticCalibrator(feature_names=DEFAULT_V2_FEATURES, l2_reg=5.0).fit(raw[:30])
+            return dict(cal.weights), cal.transform(raw)
+
+        w_orig, out_orig = run_v2(orig)
+        w_mut, out_mut = run_v2(mutated)
+
+        # Calibration weights fit on [:30] MUST be bit-for-bit identical
+        assert w_orig == w_mut
+
+        # Every prediction through index 39 (including the first 10 test matches!) MUST be bit-for-bit identical
+        for idx in range(40):
+            assert out_orig[idx].prob_winner == out_mut[idx].prob_winner
+            assert out_orig[idx].winner_overall_elo == out_mut[idx].winner_overall_elo
+            assert out_orig[idx].winner_days_since_last == out_mut[idx].winner_days_since_last
+            assert out_orig[idx].winner_retired_last_2 == out_mut[idx].winner_retired_last_2
+            assert out_orig[idx].winner_sets_last_7d == out_mut[idx].winner_sets_last_7d
+
 
 class TestDataAndBacktestMath:
-    """Verify de-vigging, surface/status parsing, scoring metrics, and Kalshi settlement math."""
+    """Verify de-vigging, surface/status parsing, scoring metrics, settlement, and anti-trap filters."""
 
     def test_de_vig_odds_sums_to_one(self) -> None:
-        # Equal odds with 5% overround (1.90 / 1.90) -> exact 50/50
         p1, p2 = de_vig_odds(1.90, 1.90)
         assert p1 == pytest.approx(0.5, abs=1e-12)
         assert p2 == pytest.approx(0.5, abs=1e-12)
 
-        # Asymmetric odds: 1.50 (66.67%) vs 2.80 (35.71%) -> overround 1.0238
         pa, pb = de_vig_odds(1.50, 2.80)
         assert pa + pb == pytest.approx(1.0, abs=1e-12)
         assert pa == pytest.approx((1 / 1.50) / (1 / 1.50 + 1 / 2.80), abs=1e-12)
@@ -294,7 +488,6 @@ class TestDataAndBacktestMath:
 
     def test_kalshi_retirement_and_walkover_trade_settlement(self) -> None:
         """Retirements settle Yes ($1.00) to official winner; walkovers settle at fair price."""
-        # Retirement match: model gives winner 0.75 vs market 0.50 -> buys Winner at Ask $0.51
         ret_match = _make_match(
             1, "2024-05-01", "Alpha", "Beta", is_retirement=True, market_winner_prob=0.50
         )
@@ -324,7 +517,6 @@ class TestDataAndBacktestMath:
         assert summary_ret.win_rate == 1.0
         assert summary_ret.net_pnl == pytest.approx(10 * (1.0 - 0.51) - expected_fee, abs=1e-9)
 
-        # Walkover match: settles at fair price ($0.50) instead of $1.00
         wo_match = _make_match(
             2, "2024-05-02", "Alpha", "Beta", is_walkover=True, market_winner_prob=0.50
         )
@@ -350,5 +542,78 @@ class TestDataAndBacktestMath:
             contracts=10,
         )
         assert summary_wo.walkover_trades == 1
-        # Bought at Ask $0.51, settled at fair $0.50 -> -$0.10 price diff minus fee
         assert summary_wo.net_pnl == pytest.approx(10 * (0.50 - 0.51) - expected_fee, abs=1e-9)
+
+    def test_anti_trap_filters_block_extreme_disagreement_recent_retirement_and_layoff(self) -> None:
+        # 1. Extreme disagreement: model=0.75 vs market=0.50 (diff=0.25 > 0.15)
+        ev_big_gap = EvaluatedMatch(
+            match=_make_match(1, "2024-06-01", "Alpha", "Beta", market_winner_prob=0.50),
+            prob_winner=0.75,
+            prob_winner_bo3=0.75,
+            winner_overall_elo=1700.0,
+            loser_overall_elo=1500.0,
+            winner_effective_elo=1700.0,
+            loser_effective_elo=1500.0,
+            winner_surface_matches=10,
+            loser_surface_matches=10,
+            elo_updated=True,
+        )
+        # 2. Recent retirement on chosen side: model=0.60 vs market=0.50 (diff=0.10 <= 0.15)
+        ev_ret_trap = EvaluatedMatch(
+            match=_make_match(2, "2024-06-02", "Alpha", "Beta", market_winner_prob=0.50),
+            prob_winner=0.60,
+            prob_winner_bo3=0.60,
+            winner_overall_elo=1600.0,
+            loser_overall_elo=1500.0,
+            winner_effective_elo=1600.0,
+            loser_effective_elo=1500.0,
+            winner_surface_matches=10,
+            loser_surface_matches=10,
+            elo_updated=True,
+            winner_retired_last_2=True,
+        )
+        # 3. Long layoff on chosen side: days_since_last=120 > 75
+        ev_layoff_trap = EvaluatedMatch(
+            match=_make_match(3, "2024-06-03", "Alpha", "Beta", market_winner_prob=0.50),
+            prob_winner=0.60,
+            prob_winner_bo3=0.60,
+            winner_overall_elo=1600.0,
+            loser_overall_elo=1500.0,
+            winner_effective_elo=1600.0,
+            loser_effective_elo=1500.0,
+            winner_surface_matches=10,
+            loser_surface_matches=10,
+            elo_updated=True,
+            winner_days_since_last=120,
+        )
+        # 4. Clean qualifying trade: diff=0.10, no recent retirement, 5 days since last match
+        ev_clean = EvaluatedMatch(
+            match=_make_match(4, "2024-06-04", "Alpha", "Beta", market_winner_prob=0.50),
+            prob_winner=0.60,
+            prob_winner_bo3=0.60,
+            winner_overall_elo=1600.0,
+            loser_overall_elo=1500.0,
+            winner_effective_elo=1600.0,
+            loser_effective_elo=1500.0,
+            winner_surface_matches=10,
+            loser_surface_matches=10,
+            elo_updated=True,
+            winner_days_since_last=5,
+        )
+
+        filtered = simulate_kalshi_trades(
+            [ev_big_gap, ev_ret_trap, ev_layoff_trap, ev_clean],
+            name="anti_trap_test",
+            order_type="taker",
+            half_spread=0.01,
+            edge_threshold=0.03,
+            contracts=10,
+            max_disagreement=0.15,
+            skip_recent_retirement=True,
+            skip_long_layoff_days=75,
+        )
+        assert filtered.num_trades == 1
+        assert filtered.skipped_max_disagreement == 1
+        assert filtered.skipped_recent_retirement == 1
+        assert filtered.skipped_long_layoff == 1
+        assert filtered.trades[0].match_id == "m_4"
