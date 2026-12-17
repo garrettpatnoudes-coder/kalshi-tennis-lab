@@ -29,7 +29,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
@@ -140,6 +140,7 @@ KNOWN_TOURNAMENT_SURFACES: dict[str, str] = {
     "beijing": "Hard",
     "tokyo": "Hard",
     "wuhan": "Hard",
+    "guanzate": "Hard",
 }
 
 
@@ -589,6 +590,41 @@ def _evaluate_coverage(
     return "matched", []
 
 
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def estimate_match_start_utc(market: dict[str, Any]) -> datetime | None:
+    """Estimate scheduled match start UTC from Kalshi's tennis market timestamps.
+
+    Kalshi sets ``expected_expiration_time`` and ``occurrence_datetime`` to
+    ``scheduled_start + 3 hours`` (and ``latest_expiration_time`` to
+    ``scheduled_start + 7 days``). Returns ``None`` when no timestamp is present.
+    """
+    for key in ("occurrence_datetime", "expected_expiration_time"):
+        dt = _parse_iso_utc(market.get(key))
+        if dt is not None:
+            return dt - timedelta(hours=3)
+    latest_dt = _parse_iso_utc(market.get("latest_expiration_time"))
+    if latest_dt is not None:
+        return latest_dt - timedelta(days=7)
+    return None
+
+
+def is_market_in_play_or_started(market: dict[str, Any], now_utc: datetime) -> bool:
+    """Return True when a market has reached or passed its estimated scheduled start time."""
+    est_start = estimate_match_start_utc(market)
+    if est_start is None:
+        return False
+    return now_utc >= est_start
+
+
 def run_scan(
     db_path: Path = DEFAULT_DB_PATH,
     config: PaperTraderConfig | None = None,
@@ -601,6 +637,7 @@ def run_scan(
     series_tickers: list[str] | None = None,
     include_doubles: bool = False,
     now_utc: datetime | None = None,
+    scoreboard_path: Path | None = None,
 ) -> dict[str, Any]:
     """Scan live open Kalshi tennis markets, persist snapshots, and flag paper-trade candidates."""
     cfg = config or PaperTraderConfig()
@@ -748,6 +785,11 @@ def run_scan(
                     if coverage_status != "matched" or model_prob_v2 is None or surface is None:
                         continue
 
+                    # Pre-match guard: never generate new paper trades once scheduled start has passed
+                    if is_market_in_play_or_started(market, ts_dt):
+                        anti_trap_skips["in_play_or_started"] += 1
+                        continue
+
                     # Liquidity & spread safety gate (strictly non-zero book, tight spread)
                     if (
                         yes_bid is None
@@ -848,6 +890,11 @@ def run_scan(
                         )
 
         conn.commit()
+        target_sb = scoreboard_path or (DEFAULT_SCOREBOARD_PATH if db_path == DEFAULT_DB_PATH else None)
+        if target_sb is not None:
+            report_md, _ = generate_live_scoreboard_markdown(conn, now_utc_str=ts_str)
+            target_sb.parent.mkdir(parents=True, exist_ok=True)
+            target_sb.write_text(report_md, encoding="utf-8")
     finally:
         conn.close()
 
@@ -1219,6 +1266,7 @@ def update_scout_verdict(
     notes: str = "",
     adjusted_prob: float | None = None,
     db_path: Path = DEFAULT_DB_PATH,
+    scoreboard_path: Path | None = None,
 ) -> dict[str, Any]:
     """Record a Context Scout verdict (``confirm`` / ``downgrade`` / ``skip``) on a paper trade."""
     status_low = status.strip().lower()
@@ -1241,6 +1289,12 @@ def update_scout_verdict(
         if cur.rowcount == 0:
             raise ValueError(f"No paper trade found with trade_id={trade_id}.")
         row = conn.execute("SELECT * FROM paper_trades WHERE trade_id = ?", (trade_id,)).fetchone()
+        target_sb = scoreboard_path or (DEFAULT_SCOREBOARD_PATH if db_path == DEFAULT_DB_PATH else None)
+        if target_sb is not None:
+            now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            report_md, _ = generate_live_scoreboard_markdown(conn, now_utc_str=now_str)
+            target_sb.parent.mkdir(parents=True, exist_ok=True)
+            target_sb.write_text(report_md, encoding="utf-8")
         return dict(row)
     finally:
         conn.close()
@@ -1342,6 +1396,7 @@ def main(argv: list[str] | None = None) -> int:
             config=cfg,
             series_tickers=args.series,
             include_doubles=args.include_doubles,
+            scoreboard_path=args.scoreboard,
         )
         _print_scan_summary(result)
         return 0
@@ -1376,6 +1431,7 @@ def main(argv: list[str] | None = None) -> int:
             notes=args.notes,
             adjusted_prob=args.adjusted_prob,
             db_path=args.db,
+            scoreboard_path=args.scoreboard,
         )
         print(
             f"Updated trade #{updated['trade_id']} ({updated['market_ticker']}): "

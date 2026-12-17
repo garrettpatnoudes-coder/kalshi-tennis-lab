@@ -103,7 +103,11 @@ def pull_ledger(
             "message": f"Remote branch '{remote}/{target_branch}' does not exist yet — starting fresh.",
         }
 
-    _run_git(["fetch", remote, target_branch], cwd=repo_root, check=True)
+    _run_git(
+        ["fetch", remote, f"+refs/heads/{target_branch}:refs/remotes/{remote}/{target_branch}"],
+        cwd=repo_root,
+        check=True,
+    )
     ref = f"{remote}/{target_branch}"
     restored: list[str] = []
 
@@ -148,7 +152,11 @@ def push_ledger(
 
     remote_has_branch = _remote_branch_exists(repo_root, remote, target_branch)
     if remote_has_branch:
-        _run_git(["fetch", remote, target_branch], cwd=repo_root, check=True)
+        _run_git(
+            ["fetch", remote, f"+refs/heads/{target_branch}:refs/remotes/{remote}/{target_branch}"],
+            cwd=repo_root,
+            check=True,
+        )
 
     with tempfile.TemporaryDirectory(prefix="kalshi_ledger_sync_") as tmp_dir_str:
         wt_path = Path(tmp_dir_str) / "wt"
