@@ -504,12 +504,14 @@ def _download_file(
     """Download a remote file to ``dest`` unless already cached (never bypasses 403)."""
     if dest.exists() and dest.stat().st_size > 0 and not refresh:
         return True, 200
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    resp = session.get(url, timeout=timeout)
-    if resp.status_code != 200:
-        return False, resp.status_code
-    dest.write_bytes(resp.content)
-    return True, 200
+    try:
+        resp = session.get(url, timeout=timeout)
+        if resp.status_code != 200:
+            return False, resp.status_code
+        dest.write_bytes(resp.content)
+        return True, 200
+    except requests.RequestException:
+        return False, 0
 
 
 def _try_download_tennis_data(
