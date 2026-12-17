@@ -1,6 +1,6 @@
 # Live Paper-Trading Scoreboard — Kalshi Tennis Lab
 
-*Updated UTC: 2026-12-17T00:14:51Z | Strictly paper-trading ledger (`ledger/paper_trades.db`).*
+*Updated UTC: 2026-12-17T00:23:36Z | Strictly paper-trading ledger (`ledger/paper_trades.db`).*
 
 ## 1. Running Probability Accuracy (Brier Score — Lower Is Better)
 
