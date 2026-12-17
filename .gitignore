@@ -24,12 +24,13 @@ data/processed/*
 !data/processed/.gitkeep
 !data/processed/player_aliases.json
 
-# Local SQLite paper-trading databases (generated locally by --scan / --settle)
+# Local SQLite paper-trading databases & live scoreboard (persisted on ledger-data branch)
 ledger/*.db
 ledger/*.db-journal
 ledger/*.db-wal
 ledger/*.db-shm
 ledger/*.sqlite*
+reports/live_scoreboard.md
 
 # OS & editor files
 .DS_Store

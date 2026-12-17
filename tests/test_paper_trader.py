@@ -609,3 +609,104 @@ def test_infer_surface_never_false_matches_substrings_or_player_surnames() -> No
     }
     assert infer_surface_from_market(event, known_market, lookup) == "Clay"
 
+
+def test_known_tournament_surfaces_includes_guanzate() -> None:
+    from src.paper_trader import KNOWN_TOURNAMENT_SURFACES, infer_surface_from_market
+
+    assert KNOWN_TOURNAMENT_SURFACES["guanzate"] == "Hard"
+    event = {"title": "Robin Catry vs Alec Deckers"}
+    market = {
+        "rules_primary": (
+            "If Robin Catry wins the Robin Catry vs Alec Deckers professional men's tennis match "
+            "in the 2026 ATP Challenger Guanzate Round Of 32, then the market resolves to Yes."
+        )
+    }
+    assert infer_surface_from_market(event, market, KNOWN_TOURNAMENT_SURFACES) == "Hard"
+
+
+def test_prematch_in_play_guard_and_scoreboard_refresh(tmp_path: Path) -> None:
+    from src.paper_trader import is_market_in_play_or_started
+
+    model, cal, matcher, surface_lookup = _build_trained_engine()
+    now_utc = datetime(2026, 12, 14, 10, 0, 0, tzinfo=timezone.utc)
+
+    # Started 1 hour ago -> expected_expiration_time = now + 2h (since Kalshi sets +3h from start)
+    live_market = {
+        "ticker": "KXATPMATCH-26DEC14SINFRI-LIVE-SIN",
+        "status": "active",
+        "title": "Will Jannik Sinner win?",
+        "yes_sub_title": "Jannik Sinner",
+        "yes_bid_dollars": "0.6000",
+        "yes_ask_dollars": "0.6200",
+        "yes_bid_size_fp": "100.00",
+        "yes_ask_size_fp": "100.00",
+        "volume_fp": "50000.00",
+        "expected_expiration_time": "2026-12-14T12:00:00Z",
+        "rules_primary": "If Jannik Sinner wins the Jannik Sinner vs Taylor Fritz match in the 2026 Indian Wells Final, then the market resolves to Yes.",
+        "rules_secondary": "Fair price walkover.",
+    }
+    # Starts in 2 hours -> expected_expiration_time = now + 5h
+    upcoming_market = {
+        "ticker": "KXATPMATCH-26DEC14SINFRI-PRE-SIN",
+        "status": "active",
+        "title": "Will Jannik Sinner win?",
+        "yes_sub_title": "Jannik Sinner",
+        "yes_bid_dollars": "0.6000",
+        "yes_ask_dollars": "0.6200",
+        "yes_bid_size_fp": "100.00",
+        "yes_ask_size_fp": "100.00",
+        "volume_fp": "100.00",
+        "expected_expiration_time": "2026-12-14T15:00:00Z",
+        "rules_primary": "If Jannik Sinner wins the Jannik Sinner vs Taylor Fritz match in the 2026 Indian Wells Final, then the market resolves to Yes.",
+        "rules_secondary": "Fair price walkover.",
+    }
+
+    assert is_market_in_play_or_started(live_market, now_utc) is True
+    assert is_market_in_play_or_started(upcoming_market, now_utc) is False
+
+    snapshot = {
+        "captured_at_utc": "2026-12-14T10:00:00Z",
+        "series": [{"ticker": "KXATPMATCH", "fee_type": "quadratic_with_maker_fees", "fee_multiplier": 1}],
+        "events_by_series": {
+            "KXATPMATCH": [
+                {"event_ticker": "KXATPMATCH-26DEC14SINFRI-LIVE", "title": "Sinner vs Fritz", "markets": [live_market]},
+                {"event_ticker": "KXATPMATCH-26DEC14SINFRI-PRE", "title": "Sinner vs Fritz", "markets": [upcoming_market]},
+            ]
+        },
+    }
+
+    db_path = tmp_path / "ledger.db"
+    sb_path = tmp_path / "live_scoreboard.md"
+    res = run_scan(
+        db_path=db_path,
+        scoreboard_path=sb_path,
+        config=PaperTraderConfig(contracts=10, edge_threshold=0.03, max_spread=0.04, max_disagreement=0.25),
+        client=_FakeKalshiClient(snapshot),
+        model=model,
+        calibrator=cal,
+        matcher=matcher,
+        surface_lookup=surface_lookup,
+        latest_hist_date="2026-12-08",
+        now_utc=now_utc,
+    )
+
+    # Both snapshots are logged, but only the upcoming market generates paper trades
+    assert res["total_snapshots"] == 2
+    assert res["anti_trap_skips"].get("in_play_or_started") == 1
+    assert {t["market_ticker"] for t in res["new_trades"]} == {"KXATPMATCH-26DEC14SINFRI-PRE-SIN"}
+    assert sb_path.exists()
+    assert "KXATPMATCH-26DEC14SINFRI-PRE-SIN" in sb_path.read_text(encoding="utf-8")
+
+    # Updating scout verdict also refreshes scoreboard markdown
+    first_tid = res["new_trades"][0]["trade_id"]
+    update_scout_verdict(
+        trade_id=first_tid,
+        status="confirm",
+        notes="Clean pre-match check",
+        adjusted_prob=0.72,
+        db_path=db_path,
+        scoreboard_path=sb_path,
+    )
+    assert "`confirm`" in sb_path.read_text(encoding="utf-8")
+
+

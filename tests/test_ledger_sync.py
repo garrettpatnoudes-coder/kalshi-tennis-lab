@@ -122,3 +122,52 @@ def test_ledger_sync_full_round_trip_preserves_sqlite_and_leaves_main_untouched(
     rows_a2 = conn_a2.execute("SELECT ticker, price FROM market_snapshots ORDER BY id").fetchall()
     conn_a2.close()
     assert rows_a2 == [("KXATPMATCH-TEST-1", 0.62), ("KXWTAMATCH-TEST-2", 0.48)]
+
+
+def test_ledger_sync_single_branch_clone_round_trip(tmp_path: Path) -> None:
+    """Fresh cloud containers clone with --single-branch; pull & push must still update remote tracking ref."""
+    repo_a, bare = _init_repo_with_bare_origin(tmp_path)
+
+    db_a = repo_a / "ledger" / "paper_trades.db"
+    db_a.parent.mkdir(parents=True, exist_ok=True)
+    conn_a = sqlite3.connect(str(db_a))
+    conn_a.execute("CREATE TABLE market_snapshots (id INTEGER PRIMARY KEY, ticker TEXT, price REAL)")
+    conn_a.execute("INSERT INTO market_snapshots (ticker, price) VALUES ('KXATPMATCH-SB-1', 0.55)")
+    conn_a.commit()
+    conn_a.close()
+
+    sb_a = repo_a / "reports" / "live_scoreboard.md"
+    sb_a.parent.mkdir(parents=True, exist_ok=True)
+    sb_a.write_text("# Scoreboard SB\n", encoding="utf-8")
+
+    assert push_ledger(repo_root=repo_a, branch="ledger-data")["pushed"] is True
+
+    # Clone strictly with --single-branch --branch main (matches remote cloud container behavior)
+    repo_sb = tmp_path / "single_branch_container"
+    _git(["clone", "--single-branch", "--branch", "main", str(bare), str(repo_sb)], cwd=tmp_path)
+    fetch_spec = _git(["config", "--get-all", "remote.origin.fetch"], cwd=repo_sb)
+    assert fetch_spec == "+refs/heads/main:refs/remotes/origin/main"
+
+    # Pull must restore both files cleanly despite single-branch refspec
+    pull_res = pull_ledger(repo_root=repo_sb, branch="ledger-data")
+    assert pull_res["remote_exists"] is True
+    assert set(pull_res["restored"]) == {"ledger/paper_trades.db", "reports/live_scoreboard.md"}
+
+    # Mutate SQLite in single-branch container and push back to ledger-data
+    conn_sb = sqlite3.connect(str(repo_sb / "ledger" / "paper_trades.db"))
+    conn_sb.execute("INSERT INTO market_snapshots (ticker, price) VALUES ('KXWTAMATCH-SB-2', 0.71)")
+    conn_sb.commit()
+    conn_sb.close()
+
+    push_res = push_ledger(repo_root=repo_sb, branch="ledger-data")
+    assert push_res["pushed"] is True
+    assert _git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_sb) == "main"
+
+    # Verify repo_a pulls the new row cleanly
+    pull_a = pull_ledger(repo_root=repo_a, branch="ledger-data")
+    assert pull_a["remote_exists"] is True
+    conn_check = sqlite3.connect(str(db_a))
+    rows = conn_check.execute("SELECT ticker, price FROM market_snapshots ORDER BY id").fetchall()
+    conn_check.close()
+    assert rows == [("KXATPMATCH-SB-1", 0.55), ("KXWTAMATCH-SB-2", 0.71)]
+
