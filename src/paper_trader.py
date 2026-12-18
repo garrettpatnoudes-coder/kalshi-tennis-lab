@@ -36,6 +36,8 @@ import re
 import sqlite3
 from typing import Any
 
+import requests
+
 try:
     from src.data_loader import (
         DEFAULT_FULL_PROCESSED_PATH,
@@ -649,10 +651,19 @@ def run_scan(
         model, calibrator, matcher, surface_lookup, latest_hist_date = load_live_v3_engine(config=cfg)
 
     kalshi = client or KalshiPublicClient()
-    snapshot = kalshi.scan_open_tennis_markets(
-        series_tickers=series_tickers,
-        include_doubles=include_doubles,
-    )
+    try:
+        snapshot = kalshi.scan_open_tennis_markets(
+            series_tickers=series_tickers,
+            include_doubles=include_doubles,
+        )
+    except requests.exceptions.RequestException as exc:
+        print(f"Warning: Kalshi public API unreachable ({exc}).")
+        snapshot = {
+            "captured_at_utc": ts_str,
+            "series": [],
+            "events_by_series": {},
+            "error": str(exc),
+        }
     series_meta = {s["ticker"]: s for s in snapshot.get("series", [])}
 
     conn = init_db(db_path)
